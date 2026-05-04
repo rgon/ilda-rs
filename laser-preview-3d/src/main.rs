@@ -104,23 +104,32 @@ fn hash3(p: vec3<f32>) -> f32 {
     return fract((q.x + q.y) * q.z);
 }
 
-// Searchlight cone parameters: returns (radial, phase*path) for a cone.
+// Searchlight cone parameters: returns (radial, phase*path*falloff).
 // - radial: closest distance from view ray to the cone axis, normalized
 //           against the cone's expected radius at that s (0 = on axis,
 //           1 = on cone surface, >1 = outside).
-// - phase*path: the same Mie phase × volumetric path-length compensation
-//               used for laser beams. Caller multiplies by its own falloff.
+// - phase*path*falloff: the same Mie phase × volumetric path-length
+//   compensation used for laser beams, additionally multiplied by an
+//   inverse-square distance falloff along the axis. Physically: a
+//   fixed-power cone spreads its energy over a cross-section whose area
+//   grows as s², so per-area density drops as 1/s². Without this, the
+//   cone would look uniformly bright from apex to tip; with it, the
+//   region near the apex is much brighter (more energy per square unit)
+//   and the cone fades toward its end.
+//   The (1 + s²·k) form keeps the apex finite (would otherwise diverge).
 fn cone_params(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>,
                half_ang: f32, len: f32) -> vec2<f32> {
     let tip = apex + axis * len;
     let r = seg_dsq(ro, rd, apex, tip);
-    let radius_at_s = r.z * len * tan(half_ang);
+    let s = r.z;
+    let radius_at_s = s * len * tan(half_ang);
     let radial = sqrt(r.x) / max(radius_at_s, 1e-3);
     let cos_a = abs(dot(rd, axis));
     let cos_a2 = cos_a * cos_a;
     let phase = cos_a2 * cos_a2 * 0.9 + 0.1;
     let path = inverseSqrt(max(1.0 - cos_a2, 0.025));
-    return vec2(radial, phase * path);
+    let falloff = 1.0 / (1.0 + s * s * 8.0);
+    return vec2(radial, phase * path * falloff);
 }
 
 @fragment fn fs(in: V) -> @location(0) vec4<f32> {
