@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "laser-protocol",
+    "laser-preview",
+    "laser-sender",
+    "laser-hw",
+    "laser-preview-3d",
+]
+# laser-firmware is excluded from default workspace builds — it requires
+# thumbv7em-none-eabihf target. Build it explicitly:
+#   cargo build -p laser-firmware --target thumbv7em-none-eabihf
+exclude = [
+    "laser-firmware",
+]

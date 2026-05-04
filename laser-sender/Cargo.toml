@@ -1,0 +1,9 @@
+[package]
+name = "laser-sender"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+laser-protocol = { path = "../laser-protocol", features = ["std"] }
+clap = { version = "4", features = ["derive"] }
+mdns-sd = "0.11"

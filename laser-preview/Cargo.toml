@@ -1,0 +1,8 @@
+[package]
+name = "laser-preview"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+laser-protocol = { path = "../laser-protocol", features = ["std"] }
+minifb = "0.27"
