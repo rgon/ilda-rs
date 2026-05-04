@@ -94,43 +94,23 @@ fn hash3(p: vec3<f32>) -> f32 {
     let src = u.src.xyz;
     let n = u32(u.src.w);
     let fog = u.par.x;
-    let wz = u.par.z;
     let time = u.cam.w;
 
-    // Dark background gradient
-    var c = vec3(0.005, 0.005, 0.018) + max(rd.y, 0.0) * 0.005;
-
-    // Floor plane y = -2
-    if rd.y < -0.001 {
-        let ft = -(ro.y + 2.0) / rd.y;
-        if ft > 0.0 {
-            let fp = ro + rd * ft;
-            let g = (1.0 - smoothstep(0.46, 0.5, abs(fract(fp.x) - 0.5)))
-                  * (1.0 - smoothstep(0.46, 0.5, abs(fract(fp.z) - 0.5)));
-            c = mix(c, vec3(0.018) + vec3(0.008) * g, exp(-ft * 0.06));
-        }
-    }
-
-    // Back wall hit test
-    var wc = vec3(0.0);
-    var wt = -1.0;
-    if rd.z > 0.001 {
-        wt = (wz - ro.z) / rd.z;
-        if wt > 0.0 {
-            let wp = ro + rd * wt;
-            if abs(wp.x) < 2.0 && wp.y > -2.0 && wp.y < 2.0 {
-                wc = vec3(0.012);
-            } else { wt = -1.0; }
-        }
-    }
+    // Dark background
+    var c = vec3(0.003, 0.003, 0.010);
 
     // Accumulate beam contributions as volumetric cones.
     // Each beam is a cone from source (point) to endpoint (wall).
     // The glow width scales with s (position along beam): tight at source,
     // wide at wall — adjacent beams merge into a smooth light volume.
     //
-    // Cost per frame: MAX_DISPLAY_BEAMS * (W*H) * ~25 FLOPS
-    //   192 beams * 640K px * 25 = ~3 GFLOPS/frame, ~180 GFLOPS @ 60fps
+    // Mie forward scattering: beams aimed toward or away from the camera
+    // appear brighter than beams perpendicular to the view direction.
+    // Phase function: phase = 0.5 + 0.5 * cos²θ  (simplified Mie lobe)
+    // where θ is the angle between the view ray and the beam axis.
+    //
+    // Cost per frame: MAX_DISPLAY_BEAMS * (W*H) * ~30 FLOPS
+    //   192 beams * 640K px * 30 = ~3.7 GFLOPS/frame
     var bc = vec3(0.0);
     for (var i = 0u; i < n; i++) {
         let b = beams[i];
@@ -147,29 +127,24 @@ fn hash3(p: vec3<f32>) -> f32 {
         let spread = max(s, 0.02);
         let adj_dsq = dsq / (spread * spread);
 
-        // Three-layer glow on the cone cross-section
-        let core = exp(-adj_dsq * 3000.0) * 1.5;
-        let mid  = exp(-adj_dsq * 400.0) * 0.35;
-        let haze = exp(-adj_dsq * 40.0) * 0.06;
+        // Three-layer glow on the cone cross-section (reduced multipliers)
+        let core = exp(-adj_dsq * 3000.0) * 0.6;
+        let mid  = exp(-adj_dsq * 400.0)  * 0.14;
+        let haze = exp(-adj_dsq * 40.0)   * 0.025;
 
         // Fog turbulence
         let turb = 0.8 + 0.2 * hash3(end * 7.0 + vec3(time * 0.3));
 
-        bc += b.col.rgb * (core + mid + haze * turb) * inten * fog;
+        // Mie forward scattering phase: cos_t = |rd · beam_unit|
+        // Rays collinear with the beam (toward or away) get phase ≈ 1.0;
+        // rays perpendicular to the beam get phase ≈ 0.5.
+        let beam_unit = normalize(end - src);
+        let cos_t = abs(dot(rd, beam_unit));
+        let phase = 0.5 + 0.5 * cos_t * cos_t;
 
-        // Projected dot on wall
-        if wt > 0.0 {
-            let wp = ro + rd * wt;
-            let dd = dot(wp - end, wp - end);
-            wc += b.col.rgb * (exp(-dd * 5000.0) * inten * 2.5
-                             + exp(-dd * 300.0) * inten * 0.15);
-        }
+        bc += b.col.rgb * (core + mid + haze * turb) * inten * fog * phase;
     }
 
-    // Composite wall behind beams
-    if wt > 0.0 {
-        c = mix(c, wc, exp(-wt * 0.03));
-    }
     c += bc;
 
     // Reinhard tone mapping + gamma
