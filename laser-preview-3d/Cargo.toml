@@ -1,0 +1,12 @@
+[package]
+name = "laser-preview-3d"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+laser-protocol = { path = "../laser-protocol", features = ["std"] }
+wgpu = "24"
+winit = "0.30"
+glam = "0.29"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"

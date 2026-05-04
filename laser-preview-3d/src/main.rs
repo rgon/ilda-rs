@@ -1,0 +1,567 @@
+use std::net::UdpSocket;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use laser_protocol::point::LaserPoint;
+use laser_protocol::wire::{self, MsgType, PacketHeader};
+use laser_protocol::DEFAULT_PORT;
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::window::{Window, WindowAttributes, WindowId};
+
+const W: u32 = 800;
+const H: u32 = 800;
+const MAX_BEAMS: usize = 4096; // GPU buffer capacity
+const MAX_DISPLAY_BEAMS: usize = 192; // shader loop limit — keep low for integrated GPUs
+const WALL_Z: f32 = 2.5;
+const SOURCE: [f32; 3] = [0.0, -1.2, -1.0];
+const DISPLAY_BUF: usize = 4096;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct Uniforms {
+    inv_vp: [[f32; 4]; 4],
+    cam_pos: [f32; 4], // .w = time
+    source: [f32; 4],  // .w = beam_count
+    params: [f32; 4],  // .x = fog_density, .z = wall_z
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct GpuBeam {
+    pos: [f32; 4], // end xyz, .w = intensity
+    col: [f32; 4], // rgb, .a = unused
+}
+
+const SHADER: &str = r#"
+struct Uniforms {
+    inv_vp: mat4x4<f32>,
+    cam: vec4<f32>,
+    src: vec4<f32>,
+    par: vec4<f32>,
+}
+struct Beam { pos: vec4<f32>, col: vec4<f32> }
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> beams: array<Beam>;
+
+struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> }
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    var o: V;
+    o.p = vec4(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = vec2(x, y);
+    return o;
+}
+
+// Closest approach between ray (ro+rd*t, t≥0) and segment (a+e*s, s∈[0,1]).
+// Returns vec3(dist², t_on_ray, s_on_segment).
+// s: 0.0 = at point a (source), 1.0 = at point b (wall).
+fn seg_dsq(ro: vec3<f32>, rd: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let e = b - a;
+    let f = ro - a;       // f = ro - a
+    let ee = dot(e, e);   // |e|²
+    let ed = dot(e, rd);  // e · rd
+    let ef = dot(e, f);   // e · (ro - a)
+    let df = dot(rd, f);  // rd · (ro - a)
+    let dn = ee - ed * ed;
+    var s: f32;
+    if abs(dn) < 1e-8 { s = clamp(ef / max(ee, 1e-8), 0.0, 1.0); }
+    else { s = clamp((ef - ed * df) / dn, 0.0, 1.0); }
+    let t = max(s * ed - df, 0.0);
+    let d = (a + e * s) - (ro + rd * t);
+    return vec3(dot(d, d), t, s);
+}
+
+fn hash3(p: vec3<f32>) -> f32 {
+    var q = fract(p * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+@fragment fn fs(in: V) -> @location(0) vec4<f32> {
+    let ndc = vec4(in.uv * 2.0 - 1.0, 1.0, 1.0);
+    let w = u.inv_vp * ndc;
+    let ro = u.cam.xyz;
+    let rd = normalize(w.xyz / w.w - ro);
+    let src = u.src.xyz;
+    let n = u32(u.src.w);
+    let fog = u.par.x;
+    let wz = u.par.z;
+    let time = u.cam.w;
+
+    // Dark background gradient
+    var c = vec3(0.005, 0.005, 0.018) + max(rd.y, 0.0) * 0.005;
+
+    // Floor plane y = -2
+    if rd.y < -0.001 {
+        let ft = -(ro.y + 2.0) / rd.y;
+        if ft > 0.0 {
+            let fp = ro + rd * ft;
+            let g = (1.0 - smoothstep(0.46, 0.5, abs(fract(fp.x) - 0.5)))
+                  * (1.0 - smoothstep(0.46, 0.5, abs(fract(fp.z) - 0.5)));
+            c = mix(c, vec3(0.018) + vec3(0.008) * g, exp(-ft * 0.06));
+        }
+    }
+
+    // Back wall hit test
+    var wc = vec3(0.0);
+    var wt = -1.0;
+    if rd.z > 0.001 {
+        wt = (wz - ro.z) / rd.z;
+        if wt > 0.0 {
+            let wp = ro + rd * wt;
+            if abs(wp.x) < 2.0 && wp.y > -2.0 && wp.y < 2.0 {
+                wc = vec3(0.012);
+            } else { wt = -1.0; }
+        }
+    }
+
+    // Accumulate beam contributions as volumetric cones.
+    // Each beam is a cone from source (point) to endpoint (wall).
+    // The glow width scales with s (position along beam): tight at source,
+    // wide at wall — adjacent beams merge into a smooth light volume.
+    //
+    // Cost per frame: MAX_DISPLAY_BEAMS * (W*H) * ~25 FLOPS
+    //   192 beams * 640K px * 25 = ~3 GFLOPS/frame, ~180 GFLOPS @ 60fps
+    var bc = vec3(0.0);
+    for (var i = 0u; i < n; i++) {
+        let b = beams[i];
+        let end = b.pos.xyz;
+        let inten = b.pos.w;
+        if inten < 0.01 { continue; }
+
+        let r = seg_dsq(ro, rd, src, end);
+        let dsq = r.x;
+        let s = r.z;   // 0 = at source, 1 = at wall
+
+        // Beam divergence: cone widens from source to wall.
+        // spread² divides dsq, making glow wider at larger s.
+        let spread = max(s, 0.02);
+        let adj_dsq = dsq / (spread * spread);
+
+        // Three-layer glow on the cone cross-section
+        let core = exp(-adj_dsq * 3000.0) * 1.5;
+        let mid  = exp(-adj_dsq * 400.0) * 0.35;
+        let haze = exp(-adj_dsq * 40.0) * 0.06;
+
+        // Fog turbulence
+        let turb = 0.8 + 0.2 * hash3(end * 7.0 + vec3(time * 0.3));
+
+        bc += b.col.rgb * (core + mid + haze * turb) * inten * fog;
+
+        // Projected dot on wall
+        if wt > 0.0 {
+            let wp = ro + rd * wt;
+            let dd = dot(wp - end, wp - end);
+            wc += b.col.rgb * (exp(-dd * 5000.0) * inten * 2.5
+                             + exp(-dd * 300.0) * inten * 0.15);
+        }
+    }
+
+    // Composite wall behind beams
+    if wt > 0.0 {
+        c = mix(c, wc, exp(-wt * 0.03));
+    }
+    c += bc;
+
+    // Reinhard tone mapping + gamma
+    c = max(c, vec3(0.0));
+    c = c / (c + 1.0);
+    c = pow(c, vec3(1.0 / 2.2));
+
+    return vec4(c, 1.0);
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// Render state
+// ---------------------------------------------------------------------------
+
+struct State {
+    window: Arc<Window>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    ubuf: wgpu::Buffer,
+    bbuf: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+    t0: Instant,
+    frame_count: u32,
+    fps_time: Instant,
+    points: Arc<Mutex<Vec<LaserPoint>>>,
+}
+
+impl State {
+    fn new(win: Arc<Window>, pts: Arc<Mutex<Vec<LaserPoint>>>) -> Self {
+        // Respects WGPU_BACKEND env var. Default includes GL + Vulkan.
+        // GL is more stable on Intel integrated (ANV loses device on Wayland).
+        // Use WGPU_BACKEND=gl to force GL if Vulkan crashes.
+        let inst = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let surface = inst.create_surface(win.clone()).unwrap();
+        let adapter = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .or_else(|| {
+            // Vulkan adapter failed, retry without surface constraint
+            eprintln!("retrying adapter without surface hint...");
+            pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        })
+        .expect("no suitable GPU adapter found");
+
+        let info = adapter.get_info();
+        eprintln!("GPU: {} ({:?})", info.name, info.backend);
+
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor::default(),
+            None,
+        ))
+        .expect("failed to create device");
+
+        let caps = surface.get_capabilities(&adapter);
+        eprintln!("Formats: {:?}", caps.formats);
+        eprintln!("Present modes: {:?}", caps.present_modes);
+        // Prefer linear (non-sRGB) format — shader does its own gamma correction.
+        // Using sRGB format would double-gamma and wash out colors.
+        let format = caps
+            .formats
+            .iter()
+            .find(|f| !f.is_srgb())
+            .copied()
+            .unwrap_or(caps.formats[0]);
+        eprintln!("Using format: {format:?}");
+
+        // Use actual window size (may differ from requested on Wayland with scaling)
+        let size = win.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                targets: &[Some(format.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (MAX_BEAMS * std::mem::size_of::<GpuBeam>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: bbuf.as_entire_binding(),
+                },
+            ],
+        });
+
+        Self {
+            window: win,
+            device,
+            queue,
+            surface,
+            config,
+            pipeline,
+            ubuf,
+            bbuf,
+            bg,
+            t0: Instant::now(),
+            frame_count: 0,
+            fps_time: Instant::now(),
+            points: pts,
+        }
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.config.width = width;
+            self.config.height = height;
+            self.surface.configure(&self.device, &self.config);
+        }
+    }
+
+    fn render(&mut self) {
+        let t = self.t0.elapsed().as_secs_f32();
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+
+        // Orbit camera
+        let a = t * 0.2;
+        let cam = Vec3::new(a.sin() * 5.0, 1.0 + (t * 0.1).sin() * 0.5, a.cos() * 5.0 - 0.5);
+        let center = Vec3::new(0.0, 0.0, WALL_Z * 0.4);
+        let vp = Mat4::perspective_rh(55f32.to_radians(), aspect, 0.1, 50.0)
+            * Mat4::look_at_rh(cam, center, Vec3::Y);
+
+        // Convert points → GPU beams (subsample to keep shader load manageable)
+        let beams: Vec<GpuBeam> = {
+            let pts = self.points.lock().unwrap();
+            let visible: Vec<&LaserPoint> =
+                pts.iter().filter(|p| !p.is_blanked()).collect();
+            let stride = (visible.len() / MAX_DISPLAY_BEAMS).max(1);
+            visible
+                .iter()
+                .step_by(stride)
+                .take(MAX_DISPLAY_BEAMS)
+                .map(|p| GpuBeam {
+                    pos: [
+                        p.x as f32 / 32767.0 * 1.5,
+                        p.y as f32 / 32767.0 * 1.5,
+                        WALL_Z,
+                        p.intensity as f32 / 255.0,
+                    ],
+                    col: [
+                        p.r as f32 / 255.0,
+                        p.g as f32 / 255.0,
+                        p.b as f32 / 255.0,
+                        0.0,
+                    ],
+                })
+                .collect()
+        };
+
+        // Upload
+        let uniforms = Uniforms {
+            inv_vp: vp.inverse().to_cols_array_2d(),
+            cam_pos: [cam.x, cam.y, cam.z, t],
+            source: [SOURCE[0], SOURCE[1], SOURCE[2], beams.len() as f32],
+            params: [1.0, 1.0, WALL_Z, 0.0],
+        };
+        self.queue
+            .write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&uniforms));
+        if !beams.is_empty() {
+            self.queue
+                .write_buffer(&self.bbuf, 0, bytemuck::cast_slice(&beams));
+        }
+
+        // Draw
+        let frame = match self.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.device, &self.config);
+                return;
+            }
+            Err(e) => {
+                eprintln!("surface error: {e}");
+                return;
+            }
+        };
+        let view = frame.texture.create_view(&Default::default());
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([enc.finish()]);
+        self.window.pre_present_notify();
+        frame.present();
+
+        // FPS counter (only counts actually presented frames)
+        self.frame_count += 1;
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.fps_time).as_secs_f32();
+        if elapsed >= 1.0 {
+            let fps = self.frame_count as f32 / elapsed;
+            let n_beams = self.points.lock().unwrap().iter().filter(|p| !p.is_blanked()).count();
+            eprintln!("FPS: {fps:.0}  beams: {n_beams}");
+            self.frame_count = 0;
+            self.fps_time = now;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// winit application
+// ---------------------------------------------------------------------------
+
+struct App {
+    state: Option<State>,
+    points: Arc<Mutex<Vec<LaserPoint>>>,
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        let w = Arc::new(
+            el.create_window(
+                WindowAttributes::default()
+                    .with_title("Laser Preview 3D")
+                    .with_inner_size(PhysicalSize::new(W, H))
+                    .with_resizable(true),
+            )
+            .unwrap(),
+        );
+        self.state = Some(State::new(w, self.points.clone()));
+    }
+
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        if let Some(s) = &self.state {
+            s.window.request_redraw();
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
+        match ev {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(s) = &mut self.state {
+                    s.resize(size.width, size.height);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(s) = &mut self.state {
+                    s.render();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+fn main() {
+    let points = Arc::new(Mutex::new(Vec::<LaserPoint>::with_capacity(DISPLAY_BUF)));
+
+    // UDP receiver thread
+    {
+        let pts = points.clone();
+        thread::spawn(move || {
+            let sock =
+                UdpSocket::bind(format!("0.0.0.0:{DEFAULT_PORT}")).expect("failed to bind UDP");
+            let mut buf = [0u8; 1500];
+            let mut pbuf = [LaserPoint::blank(); wire::MAX_POINTS_PER_PACKET];
+            loop {
+                let (len, _) = match sock.recv_from(&mut buf) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let Some(hdr) = wire::decode_header(&buf[..len]) else {
+                    continue;
+                };
+                if hdr.msg_type == MsgType::PointData {
+                    let n = wire::decode_points(
+                        &buf[PacketHeader::SIZE..len],
+                        hdr.param,
+                        &mut pbuf,
+                    );
+                    let mut p = pts.lock().unwrap();
+                    p.extend_from_slice(&pbuf[..n]);
+                    if p.len() > DISPLAY_BUF {
+                        let d = p.len() - DISPLAY_BUF;
+                        p.drain(..d);
+                    }
+                }
+            }
+        });
+    }
+
+    println!("laser-preview-3d: listening on UDP port {DEFAULT_PORT}");
+    println!("  Camera orbits automatically. Close window or Ctrl+C to exit.");
+
+    let el = EventLoop::new().unwrap();
+    el.run_app(&mut App {
+        state: None,
+        points,
+    })
+    .unwrap();
+}
