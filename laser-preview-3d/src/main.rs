@@ -10,7 +10,7 @@ use laser_protocol::wire::{self, MsgType, PacketHeader};
 use laser_protocol::DEFAULT_PORT;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
@@ -127,22 +127,34 @@ fn hash3(p: vec3<f32>) -> f32 {
         let spread = max(s, 0.02);
         let adj_dsq = dsq / (spread * spread);
 
-        // Three-layer glow on the cone cross-section (reduced multipliers)
-        let core = exp(-adj_dsq * 3000.0) * 0.6;
-        let mid  = exp(-adj_dsq * 400.0)  * 0.14;
-        let haze = exp(-adj_dsq * 40.0)   * 0.025;
+        // Three-layer glow on the cone cross-section.
+        // Higher decay constants = narrower beam cross-section.
+        let core = exp(-adj_dsq * 18000.0) * 0.9;
+        let mid  = exp(-adj_dsq * 2500.0)  * 0.04;
+        let haze = exp(-adj_dsq * 180.0)   * 0.006;
 
         // Fog turbulence
         let turb = 0.8 + 0.2 * hash3(end * 7.0 + vec3(time * 0.3));
 
-        // Mie forward scattering phase: cos_t = |rd · beam_unit|
-        // Rays collinear with the beam (toward or away) get phase ≈ 1.0;
-        // rays perpendicular to the beam get phase ≈ 0.5.
+        // Symmetric directional Mie-like scattering: beams aligned with the
+        // view (toward OR away from camera) appear much brighter than beams
+        // perpendicular to the view.
+        //
+        // Two factors combined:
+        // (1) Steep symmetric phase function: pow(|cos|, 4) * 0.9 + 0.1.
+        // (2) Path-length factor 1/|sin(angle)| approximating the volumetric
+        //     integral along the view ray. A view ray parallel to a beam
+        //     traverses much more of the beam's glow volume; a perpendicular
+        //     ray crosses it in an instant. Without this, collinear beams
+        //     project onto few pixels and look dark despite high phase —
+        //     which is what made the previous formula appear inverted.
         let beam_unit = normalize(end - src);
         let cos_t = abs(dot(rd, beam_unit));
-        let phase = 0.5 + 0.5 * cos_t * cos_t;
+        let cos_t2 = cos_t * cos_t;
+        let phase = cos_t2 * cos_t2 * 0.9 + 0.1;
+        let path = inverseSqrt(max(1.0 - cos_t2, 0.025)); // 1.0 (perp) → ~6.3 (aligned)
 
-        bc += b.col.rgb * (core + mid + haze * turb) * inten * fog * phase;
+        bc += b.col.rgb * (core + mid + haze * turb) * inten * fog * phase * path;
     }
 
     c += bc;
@@ -174,6 +186,11 @@ struct State {
     frame_count: u32,
     fps_time: Instant,
     points: Arc<Mutex<Vec<LaserPoint>>>,
+    // Mouse orbit
+    yaw: f32,
+    pitch: f32,
+    mouse_down: bool,
+    last_mouse: Option<(f64, f64)>,
 }
 
 impl State {
@@ -331,6 +348,10 @@ impl State {
             frame_count: 0,
             fps_time: Instant::now(),
             points: pts,
+            yaw: 0.0,
+            pitch: 0.2,
+            mouse_down: false,
+            last_mouse: None,
         }
     }
 
@@ -346,9 +367,14 @@ impl State {
         let t = self.t0.elapsed().as_secs_f32();
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
 
-        // Orbit camera
-        let a = t * 0.2;
-        let cam = Vec3::new(a.sin() * 5.0, 1.0 + (t * 0.1).sin() * 0.5, a.cos() * 5.0 - 0.5);
+        // Camera from spherical coordinates controlled by mouse drag.
+        // yaw = horizontal angle, pitch = elevation angle.
+        let r = 5.0_f32;
+        let cam = Vec3::new(
+            self.yaw.sin() * r * self.pitch.cos(),
+            r * self.pitch.sin() + 1.0,
+            self.yaw.cos() * r * self.pitch.cos() - 0.5,
+        );
         let center = Vec3::new(0.0, 0.0, WALL_Z * 0.4);
         let vp = Mat4::perspective_rh(55f32.to_radians(), aspect, 0.1, 50.0)
             * Mat4::look_at_rh(cam, center, Vec3::Y);
@@ -480,6 +506,31 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => {
                 if let Some(s) = &mut self.state {
                     s.resize(size.width, size.height);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(s) = &mut self.state {
+                    if button == MouseButton::Left {
+                        s.mouse_down = state == ElementState::Pressed;
+                        if !s.mouse_down {
+                            s.last_mouse = None;
+                        }
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(s) = &mut self.state {
+                    if s.mouse_down {
+                        if let Some((lx, ly)) = s.last_mouse {
+                            let dx = (position.x - lx) as f32;
+                            let dy = (position.y - ly) as f32;
+                            s.yaw -= dx * 0.005;
+                            s.pitch = (s.pitch + dy * 0.005).clamp(-1.4, 1.4);
+                        }
+                        s.last_mouse = Some((position.x, position.y));
+                    } else {
+                        s.last_mouse = None;
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
