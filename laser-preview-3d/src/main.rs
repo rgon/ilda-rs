@@ -26,9 +26,15 @@ const DISPLAY_BUF: usize = 4096;
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct Uniforms {
     inv_vp: [[f32; 4]; 4],
-    cam_pos: [f32; 4], // .w = time
-    source: [f32; 4],  // .w = beam_count
-    params: [f32; 4],  // .x = fog_density, .z = wall_z
+    cam_pos: [f32; 4],  // .w = time
+    source: [f32; 4],   // .w = beam_count
+    params: [f32; 4],   // .x = fog_density, .z = wall_z
+    sl_apex: [f32; 4],   // searchlight 1 (diffuse): apex xyz, .w = half-angle
+    sl_axis: [f32; 4],   // searchlight 1: unit axis xyz, .w = length
+    sl_color: [f32; 4],  // searchlight 1: rgb, .a = intensity
+    sl2_apex: [f32; 4],  // searchlight 2 (sharp): apex xyz, .w = half-angle
+    sl2_axis: [f32; 4],  // searchlight 2: unit axis xyz, .w = length
+    sl2_color: [f32; 4], // searchlight 2: rgb, .a = intensity
 }
 
 #[repr(C)]
@@ -44,6 +50,12 @@ struct Uniforms {
     cam: vec4<f32>,
     src: vec4<f32>,
     par: vec4<f32>,
+    sl_apex: vec4<f32>,   // searchlight 1: .xyz apex, .w half-angle
+    sl_axis: vec4<f32>,   // searchlight 1: .xyz unit axis, .w length
+    sl_color: vec4<f32>,  // searchlight 1: .rgb color, .a intensity
+    sl2_apex: vec4<f32>,  // searchlight 2: .xyz apex, .w half-angle
+    sl2_axis: vec4<f32>,  // searchlight 2: .xyz unit axis, .w length
+    sl2_color: vec4<f32>, // searchlight 2: .rgb color, .a intensity
 }
 struct Beam { pos: vec4<f32>, col: vec4<f32> }
 
@@ -84,6 +96,25 @@ fn hash3(p: vec3<f32>) -> f32 {
     var q = fract(p * 0.1031);
     q += dot(q, q.yzx + 33.33);
     return fract((q.x + q.y) * q.z);
+}
+
+// Searchlight cone parameters: returns (radial, phase*path) for a cone.
+// - radial: closest distance from view ray to the cone axis, normalized
+//           against the cone's expected radius at that s (0 = on axis,
+//           1 = on cone surface, >1 = outside).
+// - phase*path: the same Mie phase × volumetric path-length compensation
+//               used for laser beams. Caller multiplies by its own falloff.
+fn cone_params(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>,
+               half_ang: f32, len: f32) -> vec2<f32> {
+    let tip = apex + axis * len;
+    let r = seg_dsq(ro, rd, apex, tip);
+    let radius_at_s = r.z * len * tan(half_ang);
+    let radial = sqrt(r.x) / max(radius_at_s, 1e-3);
+    let cos_a = abs(dot(rd, axis));
+    let cos_a2 = cos_a * cos_a;
+    let phase = cos_a2 * cos_a2 * 0.9 + 0.1;
+    let path = inverseSqrt(max(1.0 - cos_a2, 0.025));
+    return vec2(radial, phase * path);
 }
 
 @fragment fn fs(in: V) -> @location(0) vec4<f32> {
@@ -158,6 +189,31 @@ fn hash3(p: vec3<f32>) -> f32 {
     }
 
     c += bc;
+
+    // Searchlight cones — wide, panning beams treated as fat segments
+    // along their axis. Same closed-form primitive as the laser beams,
+    // but the "radius" grows linearly with s instead of via the spread
+    // factor. cone_params() returns (radial, phase*path); each call site
+    // applies its own edge falloff to `radial`.
+    //
+    // The max(radius_at_s, 1e-3) inside cone_params guards against the
+    // apex singularity where s → 0 and the cone collapses to a point.
+    // This is a closed-form approximation, not true volumetric integration.
+
+    // Searchlight 1: diffuse Gaussian falloff — soft, smoky cone with a
+    // bright axis fading smoothly to invisible. exp(-r² * 4) means roughly
+    // 60% brightness at the cone surface, no hard cutoff.
+    let p1 = cone_params(ro, rd, u.sl_apex.xyz, u.sl_axis.xyz, u.sl_apex.w, u.sl_axis.w);
+    let d1 = exp(-p1.x * p1.x * 4.0);
+    c += u.sl_color.rgb * u.sl_color.a * d1 * p1.y * fog;
+
+    // Searchlight 2: smoothstep falloff — hard-edged "spotlight" beam.
+    // Density is ~1.0 across the cone interior and falls to 0 over the
+    // outer 15% of the radius, giving a visible cone wall instead of a
+    // diffuse haze.
+    let p2 = cone_params(ro, rd, u.sl2_apex.xyz, u.sl2_axis.xyz, u.sl2_apex.w, u.sl2_axis.w);
+    let d2 = smoothstep(1.0, 0.85, p2.x);
+    c += u.sl2_color.rgb * u.sl2_color.a * d2 * p2.y * fog;
 
     // Reinhard tone mapping + gamma
     c = max(c, vec3(0.0));
@@ -406,12 +462,48 @@ impl State {
                 .collect()
         };
 
+        // Searchlight 1 (diffuse, warm): apex above the laser source, axis
+        // sweeping in the horizontal plane (continuous yaw, never reverses)
+        // with a slight downward tilt so the cone slices through the beam
+        // volume.
+        let sl_yaw = t * 0.4;
+        let sl_tilt = -0.18_f32;
+        let sl_apex = [0.0, 1.4, 0.5, 0.13_f32]; // .w = half-angle (~7.5°)
+        let sl_axis = [
+            sl_yaw.sin() * sl_tilt.cos(),
+            sl_tilt.sin(),
+            sl_yaw.cos() * sl_tilt.cos(),
+            5.5_f32, // length
+        ];
+        let sl_color = [1.0, 0.92, 0.78, 0.45_f32]; // warm white, intensity
+
+        // Searchlight 2 (sharp, cool): offset position, counter-rotating at
+        // a different speed so the two beams cross visibly. Narrower cone
+        // and lower intensity since the smoothstep edge gives uniform
+        // brightness across the interior (no axis hot-spot to tone-map).
+        let sl2_yaw = -t * 0.55 + 1.0;
+        let sl2_tilt = -0.10_f32;
+        let sl2_apex = [-0.4, 1.5, 0.2, 0.09_f32]; // .w = half-angle (~5.2°)
+        let sl2_axis = [
+            sl2_yaw.sin() * sl2_tilt.cos(),
+            sl2_tilt.sin(),
+            sl2_yaw.cos() * sl2_tilt.cos(),
+            5.0_f32,
+        ];
+        let sl2_color = [0.7, 0.85, 1.0, 0.3_f32]; // cool blue-white
+
         // Upload
         let uniforms = Uniforms {
             inv_vp: vp.inverse().to_cols_array_2d(),
             cam_pos: [cam.x, cam.y, cam.z, t],
             source: [SOURCE[0], SOURCE[1], SOURCE[2], beams.len() as f32],
             params: [1.0, 1.0, WALL_Z, 0.0],
+            sl_apex,
+            sl_axis,
+            sl_color,
+            sl2_apex,
+            sl2_axis,
+            sl2_color,
         };
         self.queue
             .write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&uniforms));
