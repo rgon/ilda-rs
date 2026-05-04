@@ -35,6 +35,9 @@ struct Uniforms {
     sl2_apex: [f32; 4],  // searchlight 2 (sharp): apex xyz, .w = half-angle
     sl2_axis: [f32; 4],  // searchlight 2: unit axis xyz, .w = length
     sl2_color: [f32; 4], // searchlight 2: rgb, .a = intensity
+    sl3_apex: [f32; 4],  // searchlight 3 (wide blue, horizontal): apex xyz, .w = half-angle
+    sl3_axis: [f32; 4],  // searchlight 3: unit axis xyz, .w = length
+    sl3_color: [f32; 4], // searchlight 3: rgb, .a = intensity
 }
 
 #[repr(C)]
@@ -56,6 +59,9 @@ struct Uniforms {
     sl2_apex: vec4<f32>,  // searchlight 2: .xyz apex, .w half-angle
     sl2_axis: vec4<f32>,  // searchlight 2: .xyz unit axis, .w length
     sl2_color: vec4<f32>, // searchlight 2: .rgb color, .a intensity
+    sl3_apex: vec4<f32>,  // searchlight 3: .xyz apex, .w half-angle
+    sl3_axis: vec4<f32>,  // searchlight 3: .xyz unit axis, .w length
+    sl3_color: vec4<f32>, // searchlight 3: .rgb color, .a intensity
 }
 struct Beam { pos: vec4<f32>, col: vec4<f32> }
 
@@ -214,6 +220,13 @@ fn cone_params(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>,
     let p2 = cone_params(ro, rd, u.sl2_apex.xyz, u.sl2_axis.xyz, u.sl2_apex.w, u.sl2_axis.w);
     let d2 = smoothstep(1.0, 0.85, p2.x);
     c += u.sl2_color.rgb * u.sl2_color.a * d2 * p2.y * fog;
+
+    // Searchlight 3: wide blue, axis pinned to the horizontal plane (no
+    // vertical tilt) — sweeps left↔right at eye level. Very soft Gaussian
+    // (exp(-r² * 1.5)) so the cone edges fade gradually over a wide volume.
+    let p3 = cone_params(ro, rd, u.sl3_apex.xyz, u.sl3_axis.xyz, u.sl3_apex.w, u.sl3_axis.w);
+    let d3 = exp(-p3.x * p3.x * 1.5);
+    c += u.sl3_color.rgb * u.sl3_color.a * d3 * p3.y * fog;
 
     // Reinhard tone mapping + gamma
     c = max(c, vec3(0.0));
@@ -492,6 +505,17 @@ impl State {
         ];
         let sl2_color = [0.7, 0.85, 1.0, 0.3_f32]; // cool blue-white
 
+        // Searchlight 3 (wide pure blue, soft): no panning — fixed forward
+        // direction (yaw = 0). Tilt oscillates smoothly between 0° (axis
+        // along +Z, horizontal) and 70° (axis pitched upward). Wide
+        // half-angle + gentle Gaussian falloff gives a broad, soft volume.
+        let sl3_max_tilt = 70.0_f32.to_radians();
+        // 0.5*(1 - cos) maps the cycle to [0, max_tilt] starting at 0.
+        let sl3_tilt = 0.5 * (1.0 - (t * 0.7).cos()) * sl3_max_tilt;
+        let sl3_apex = [0.0, -1.5, 0.5, 0.28_f32]; // .w = half-angle (~16°)
+        let sl3_axis = [0.0, sl3_tilt.sin(), sl3_tilt.cos(), 5.5_f32];
+        let sl3_color = [0.0, 0.0, 1.0, 0.35_f32]; // pure blue
+
         // Upload
         let uniforms = Uniforms {
             inv_vp: vp.inverse().to_cols_array_2d(),
@@ -504,6 +528,9 @@ impl State {
             sl2_apex,
             sl2_axis,
             sl2_color,
+            sl3_apex,
+            sl3_axis,
+            sl3_color,
         };
         self.queue
             .write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&uniforms));
