@@ -30,6 +30,12 @@ const BEAM_LEN: f32 = 50.0;
 // range, plenty for our additive scene. Tone-mapping happens in a
 // post-process pass that reads from this texture.
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+// Intermediate target between the tonemap pass and the FXAA pass. Tonemap
+// outputs gamma-corrected values; FXAA needs a sampleable texture in
+// perceptual space (luma comparisons) — exactly what Rgba8Unorm holding
+// post-gamma values gives us. Surface format would also work but is
+// platform-dependent; pinning to Rgba8Unorm keeps the AA pass portable.
+const LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -538,6 +544,106 @@ fn hash21(p: vec2<f32>) -> f32 {
 }
 "#;
 
+// FXAA post-process pass. Reads the gamma-corrected LDR target produced by
+// the tonemap pass and writes anti-aliased output to the swapchain.
+//
+// Compact "FXAA Console" variant (Timothy Lottes, FXAA 3.11). Algorithm:
+//  1. Sample center + 4 corner taps (NW/NE/SW/SE).
+//  2. Compute luma range across the 4 corners. If contrast is below the
+//     edge threshold, return the center sample untouched (skips ~80% of
+//     pixels — flat regions don't need AA).
+//  3. Otherwise compute an edge-tangent direction from corner-luma
+//     differences, normalize it to texel scale, and clamp its span.
+//  4. Sample two pairs along that direction and blend toward whichever
+//     average lies inside the local luma range — this softens jaggies
+//     along the edge tangent without smearing texture detail.
+const FXAA_SHADER: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+
+struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> }
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    var o: V;
+    o.p = vec4(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = vec2(x, y);
+    return o;
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    // Rec. 601 luma weights — close enough to perceptual for AA edge
+    // detection. (Rec. 709 differs by <2% on these weights and isn't
+    // worth the extra mults for this purpose.)
+    return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+@fragment fn fs(in: V) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(src_tex));
+    let texel = 1.0 / dims;
+
+    let rgbM  = textureSample(src_tex, src_samp, in.uv).rgb;
+    let rgbNW = textureSample(src_tex, src_samp, in.uv + vec2(-texel.x, -texel.y)).rgb;
+    let rgbNE = textureSample(src_tex, src_samp, in.uv + vec2( texel.x, -texel.y)).rgb;
+    let rgbSW = textureSample(src_tex, src_samp, in.uv + vec2(-texel.x,  texel.y)).rgb;
+    let rgbSE = textureSample(src_tex, src_samp, in.uv + vec2( texel.x,  texel.y)).rgb;
+
+    let lM  = luma(rgbM);
+    let lNW = luma(rgbNW);
+    let lNE = luma(rgbNE);
+    let lSW = luma(rgbSW);
+    let lSE = luma(rgbSE);
+
+    let lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+    let lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+    let range = lMax - lMin;
+
+    // Below-threshold pixels are flat → no AA needed.
+    let EDGE_THRESHOLD_MIN: f32 = 0.0312;
+    let EDGE_THRESHOLD: f32     = 0.125;
+    if range < max(EDGE_THRESHOLD_MIN, lMax * EDGE_THRESHOLD) {
+        return vec4<f32>(rgbM, 1.0);
+    }
+
+    // Edge-tangent direction: positive Y if luma increases toward south,
+    // positive X if luma increases toward east. Pre-rotated by 90° so
+    // the resulting `dir` already points along the edge (perpendicular
+    // to the gradient).
+    var dir: vec2<f32>;
+    dir.x = -((lNW + lNE) - (lSW + lSE));
+    dir.y =  ((lNW + lSW) - (lNE + lSE));
+
+    // Normalize: divide by min component, scaled by a luma-dependent
+    // reduction so dim regions don't get over-blurred. Span clamp keeps
+    // the search radius bounded to a few texels.
+    let REDUCE_MUL: f32 = 0.125;
+    let REDUCE_MIN: f32 = 0.0078125; // 1/128
+    let SPAN_MAX:   f32 = 8.0;
+    let reduce = max(REDUCE_MIN, (lNW + lNE + lSW + lSE) * 0.25 * REDUCE_MUL);
+    let scale = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
+    dir = clamp(dir * scale, vec2<f32>(-SPAN_MAX), vec2<f32>(SPAN_MAX)) * texel;
+
+    // Two-tap and four-tap averages along the edge tangent.
+    let rgbA = 0.5 * (
+        textureSample(src_tex, src_samp, in.uv + dir * (1.0 / 3.0 - 0.5)).rgb
+      + textureSample(src_tex, src_samp, in.uv + dir * (2.0 / 3.0 - 0.5)).rgb
+    );
+    let rgbB = rgbA * 0.5 + 0.25 * (
+        textureSample(src_tex, src_samp, in.uv + dir * -0.5).rgb
+      + textureSample(src_tex, src_samp, in.uv + dir *  0.5).rgb
+    );
+    let lB = luma(rgbB);
+
+    // The 4-tap average can drift outside the local luma range when the
+    // edge curves; in that case fall back to the safer 2-tap result.
+    if lB < lMin || lB > lMax {
+        return vec4<f32>(rgbA, 1.0);
+    }
+    return vec4<f32>(rgbB, 1.0);
+}
+"#;
+
 // ---------------------------------------------------------------------------
 // Render state
 // ---------------------------------------------------------------------------
@@ -558,6 +664,46 @@ fn create_hdr_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
         view_formats: &[],
     });
     tex.create_view(&Default::default())
+}
+
+fn create_ldr_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ldr"),
+        size: wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: LDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    tex.create_view(&Default::default())
+}
+
+fn create_fxaa_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    ldr_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("fxaa-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(ldr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
 
 fn create_tonemap_bg(
@@ -604,9 +750,15 @@ struct State {
     // HDR offscreen target + tone-map pass
     hdr_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
-    tonemap_pipeline: wgpu::RenderPipeline,
+    tonemap_pipeline_ldr: wgpu::RenderPipeline,
+    tonemap_pipeline_surface: wgpu::RenderPipeline,
     tonemap_bgl: wgpu::BindGroupLayout,
     tonemap_bg: wgpu::BindGroup,
+    ldr_view: wgpu::TextureView,
+    fxaa_pipeline: wgpu::RenderPipeline,
+    fxaa_bgl: wgpu::BindGroupLayout,
+    fxaa_bg: wgpu::BindGroup,
+    fxaa_enabled: bool,
     t0: Instant,
     frame_count: u32,
     fps_time: Instant,
@@ -619,7 +771,7 @@ struct State {
 }
 
 impl State {
-    fn new(win: Arc<Window>, pts: Arc<Mutex<Vec<LaserPoint>>>) -> Self {
+    fn new(win: Arc<Window>, pts: Arc<Mutex<Vec<LaserPoint>>>, fxaa_enabled: bool) -> Self {
         // Respects WGPU_BACKEND env var. Default includes GL + Vulkan.
         // GL is more stable on Intel integrated (ANV loses device on Wayland).
         // Use WGPU_BACKEND=gl to force GL if Vulkan crashes.
@@ -839,28 +991,36 @@ impl State {
             bind_group_layouts: &[&tonemap_bgl],
             push_constant_ranges: &[],
         });
-        let tonemap_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("tonemap-pipeline"),
-            layout: Some(&tonemap_pl),
-            vertex: wgpu::VertexState {
-                module: &tonemap_shader,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &tonemap_shader,
-                entry_point: Some("fs"),
-                // Final output goes to the surface with its native format.
-                targets: &[Some(format.into())],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
+        // Two tonemap pipelines that share everything except output
+        // format: one targets the LDR intermediate (for the FXAA path)
+        // and one targets the swapchain (for the direct, no-AA path).
+        // We pick which to draw with at render time based on the
+        // `--fxaa` flag, avoiding a redundant copy pass when AA is off.
+        let make_tonemap_pipeline = |label: &str, target: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&tonemap_pl),
+                vertex: wgpu::VertexState {
+                    module: &tonemap_shader,
+                    entry_point: Some("vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &tonemap_shader,
+                    entry_point: Some("fs"),
+                    targets: &[Some(target.into())],
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let tonemap_pipeline_ldr = make_tonemap_pipeline("tonemap-pipeline-ldr", LDR_FORMAT);
+        let tonemap_pipeline_surface = make_tonemap_pipeline("tonemap-pipeline-surface", format);
 
         let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniforms"),
@@ -894,6 +1054,62 @@ impl State {
         });
         let tonemap_bg = create_tonemap_bg(&device, &tonemap_bgl, &hdr_view, &sampler, &ubuf);
 
+        // ---- FXAA post-process pipeline ----
+        let fxaa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fxaa-shader"),
+            source: wgpu::ShaderSource::Wgsl(FXAA_SHADER.into()),
+        });
+        let fxaa_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fxaa-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let fxaa_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fxaa-pl"),
+            bind_group_layouts: &[&fxaa_bgl],
+            push_constant_ranges: &[],
+        });
+        let fxaa_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fxaa-pipeline"),
+            layout: Some(&fxaa_pl),
+            vertex: wgpu::VertexState {
+                module: &fxaa_shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fxaa_shader,
+                entry_point: Some("fs"),
+                // Final output to the swapchain in its native format.
+                targets: &[Some(format.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let ldr_view = create_ldr_view(&device, config.width, config.height);
+        let fxaa_bg = create_fxaa_bg(&device, &fxaa_bgl, &ldr_view, &sampler);
+
         Self {
             window: win,
             device,
@@ -908,9 +1124,15 @@ impl State {
             laser_verts: Vec::with_capacity(MAX_LASER_VERTS),
             hdr_view,
             sampler,
-            tonemap_pipeline,
+            tonemap_pipeline_ldr,
+            tonemap_pipeline_surface,
             tonemap_bgl,
             tonemap_bg,
+            ldr_view,
+            fxaa_pipeline,
+            fxaa_bgl,
+            fxaa_bg,
+            fxaa_enabled,
             t0: Instant::now(),
             frame_count: 0,
             fps_time: Instant::now(),
@@ -938,6 +1160,13 @@ impl State {
                 &self.hdr_view,
                 &self.sampler,
                 &self.ubuf,
+            );
+            self.ldr_view = create_ldr_view(&self.device, width, height);
+            self.fxaa_bg = create_fxaa_bg(
+                &self.device,
+                &self.fxaa_bgl,
+                &self.ldr_view,
+                &self.sampler,
             );
         }
     }
@@ -1273,10 +1502,47 @@ impl State {
             }
         }
 
-        // Pass 2: HDR → surface, applying Reinhard tone-map + gamma.
-        {
+        if self.fxaa_enabled {
+            // Pass 2a: HDR → LDR intermediate (tone-map + gamma).
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("tonemap-pass-ldr"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.ldr_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.tonemap_pipeline_ldr);
+                pass.set_bind_group(0, &self.tonemap_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            // Pass 2b: LDR → surface, applying FXAA.
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("fxaa-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.fxaa_pipeline);
+                pass.set_bind_group(0, &self.fxaa_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        } else {
+            // Pass 2: HDR → surface directly (tone-map + gamma, no AA).
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("tonemap-pass"),
+                label: Some("tonemap-pass-surface"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
@@ -1287,7 +1553,7 @@ impl State {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.tonemap_pipeline);
+            pass.set_pipeline(&self.tonemap_pipeline_surface);
             pass.set_bind_group(0, &self.tonemap_bg, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -1318,6 +1584,7 @@ impl State {
 struct App {
     state: Option<State>,
     points: Arc<Mutex<Vec<LaserPoint>>>,
+    fxaa_enabled: bool,
 }
 
 impl ApplicationHandler for App {
@@ -1334,7 +1601,7 @@ impl ApplicationHandler for App {
             )
             .unwrap(),
         );
-        self.state = Some(State::new(w, self.points.clone()));
+        self.state = Some(State::new(w, self.points.clone(), self.fxaa_enabled));
     }
 
     fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
@@ -1393,6 +1660,11 @@ impl ApplicationHandler for App {
 // ---------------------------------------------------------------------------
 
 fn main() {
+    // Tiny CLI: `--fxaa` enables the FXAA post-process pass. Off by
+    // default — the unfiltered output preserves single-pixel-thin laser
+    // strokes that FXAA can over-soften.
+    let fxaa_enabled = std::env::args().any(|a| a == "--fxaa");
+
     let points = Arc::new(Mutex::new(Vec::<LaserPoint>::with_capacity(DISPLAY_BUF)));
 
     // UDP receiver thread
@@ -1429,12 +1701,17 @@ fn main() {
     }
 
     println!("laser-preview-3d: listening on UDP port {DEFAULT_PORT}");
+    println!(
+        "  FXAA: {}  (toggle with --fxaa)",
+        if fxaa_enabled { "on" } else { "off" }
+    );
     println!("  Camera orbits automatically. Close window or Ctrl+C to exit.");
 
     let el = EventLoop::new().unwrap();
     el.run_app(&mut App {
         state: None,
         points,
+        fxaa_enabled,
     })
     .unwrap();
 }
