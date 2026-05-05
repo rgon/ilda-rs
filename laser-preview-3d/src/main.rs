@@ -365,9 +365,20 @@ fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) ->
     let outer_path = cone_path_len(ro, rd, u.sl4_apex.xyz, u.sl4_axis.xyz, u.sl4_apex.w, u.sl4_axis.w);
     let inner_path = cone_path_len(ro, rd, u.sl4_apex.xyz, u.sl4_axis.xyz, u.sl4_inner.x, u.sl4_axis.w);
     let donut_path = max(0.0, outer_path - inner_path);
-    let d4 = donut_path * 0.6; // brightness scale
-    // Mie-style phase only (no 1/sin path factor — the integral above already
-    // captures volumetric path length, so adding 1/sin would double-count).
+    // Beer-Lambert (1 − exp(−path·k)) instead of linear path×scale. Linear
+    // path makes "tangent" rays — those skimming the cone wall through a
+    // long stretch of annular volume — many times brighter than rays that
+    // cross perpendicularly through the hole. Side-view of the donut then
+    // gets a bright rim and a dim middle, which doesn't match how a real
+    // scattering volume looks. Beer-Lambert is the actual physics for
+    // light passing through a uniform-density medium: short paths give
+    // linear response, long paths saturate. With k=2.0 the rim and middle
+    // end up at comparable brightness, killing the rim-band artifact.
+    let d4 = (1.0 - exp(-donut_path * 2.0)) * 1.4;
+    // Phase depends on the angle between the cone axis and the view ray
+    // (Mie scattering is a property of the *light direction*, not the
+    // local volume geometry). No 1/sin path factor — donut_path already
+    // captures volumetric depth.
     let cos4 = abs(dot(rd, u.sl4_axis.xyz));
     let phase4 = 0.6 + 0.4 * cos4 * cos4;
     c += u.sl4_color.rgb * u.sl4_color.a * d4 * phase4 * fog;
@@ -1059,10 +1070,12 @@ impl ApplicationHandler for App {
                         if let Some((lx, ly)) = s.last_mouse {
                             let dx = (position.x - lx) as f32;
                             let dy = (position.y - ly) as f32;
-                            // FPS convention: drag right → look right (yaw
-                            // increases), drag up → look up (pitch increases).
-                            s.yaw += dx * 0.005;
-                            s.pitch = (s.pitch - dy * 0.005).clamp(-1.4, 1.4);
+                            // Drag-the-scene convention: dragging the cursor
+                            // right pulls the scene right, so the camera
+                            // rotates left (yaw decreases). Likewise, drag
+                            // down → camera tilts up.
+                            s.yaw -= dx * 0.005;
+                            s.pitch = (s.pitch + dy * 0.005).clamp(-1.4, 1.4);
                         }
                         s.last_mouse = Some((position.x, position.y));
                     } else {
