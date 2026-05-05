@@ -14,6 +14,16 @@ const DISPLAY_BUFFER_SIZE: usize = 8192;
 /// Fade factor per frame (0.0 = instant clear, 1.0 = never fades). Simulates phosphor persistence.
 const FADE: f32 = 0.88;
 
+// Velocity / dwell-time compensation. Scan rate is constant (one ILDA
+// point per dt), so segment length in pixels is proportional to galvo
+// velocity. Brightness per pixel scales as 1/velocity: slow scan
+// concentrates energy, fast scan spreads it thin. Blanked points still
+// consume one dt of travel time, so they correctly affect the velocity
+// at the next lit point.
+const VEL_REF_LEN: f32 = 10.0;
+const VEL_MIN_COMP: f32 = 0.1;
+const VEL_MAX_COMP: f32 = 20.0;
+
 fn main() {
     let bind_addr = format!("0.0.0.0:{DEFAULT_PORT}");
     println!("laser-preview: listening on {bind_addr}");
@@ -92,6 +102,10 @@ fn main() {
     window.set_target_fps(60);
 
     let mut framebuf = vec![0u32; WIDTH * HEIGHT];
+    // Carries the last point across frames so the velocity at the first
+    // point of a new batch is still computed correctly (rather than
+    // defaulting to neutral when each frame's batch is short).
+    let mut prev_for_velocity: Option<LaserPoint> = None;
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
         // Fade existing pixels (phosphor decay).
@@ -110,16 +124,53 @@ fn main() {
             lock.drain(..).collect()
         };
 
-        if pts.len() >= 2 {
-            for pair in pts.windows(2) {
-                let a = &pair[0];
-                let b = &pair[1];
-                // Don't draw lines from or to blanked points.
+        if !pts.is_empty() {
+            // Per-point velocity compensation. v_comp[i] is computed from
+            // the pixel-space distance between point i-1 and point i —
+            // i.e. the velocity at which the galvo arrived at point i.
+            // Blanked points participate in the time budget (constant
+            // scan rate), so a lit point preceded by a blanked traversal
+            // still gets the right velocity.
+            let mut v_comp: Vec<f32> = Vec::with_capacity(pts.len());
+            let mut prev = prev_for_velocity;
+            for p in &pts {
+                let comp = match prev {
+                    Some(pp) => {
+                        let dx = laser_to_px(p.x, WIDTH) as f32 - laser_to_px(pp.x, WIDTH) as f32;
+                        let dy = laser_to_px(p.y, HEIGHT) as f32 - laser_to_px(pp.y, HEIGHT) as f32;
+                        let seg = (dx * dx + dy * dy).sqrt();
+                        (VEL_REF_LEN / seg.max(1e-3)).clamp(VEL_MIN_COMP, VEL_MAX_COMP)
+                    }
+                    None => 1.0,
+                };
+                v_comp.push(comp);
+                prev = Some(*p);
+            }
+            prev_for_velocity = pts.last().copied();
+
+            for i in 0..pts.len().saturating_sub(1) {
+                let a = &pts[i];
+                let b = &pts[i + 1];
                 if a.is_blanked() || b.is_blanked() {
                     continue;
                 }
-                let color = point_color(b);
+                // Average comp across the segment endpoints — Bresenham
+                // draws a flat-color line, so per-line scaling is the
+                // best we can do without a per-pixel interpolator.
+                let comp = (v_comp[i] + v_comp[i + 1]) * 0.5;
+                let color = scale_color(point_color(b), comp);
                 draw_line(&mut framebuf, a, b, color);
+
+                // Halo stamp for slow/stopped points. A 1-pixel line at a
+                // dwell coordinate caps at 255/channel under additive
+                // blending — invisible against streaks. Real laser dots
+                // bloom outward; we approximate by stamping a small disk
+                // whose radius grows with comp. comp ≤ 1 → no extra
+                // (already a streak); comp = 20 → ~3px radius dot.
+                let halo_r = ((comp - 1.0).max(0.0).sqrt() * 0.9) as i32;
+                if halo_r > 0 {
+                    stamp_disk(&mut framebuf, b, halo_r, color);
+                }
             }
         }
 
@@ -179,6 +230,39 @@ fn draw_line(buf: &mut [u32], a: &LaserPoint, b: &LaserPoint, color: u32) {
             y += sy;
         }
     }
+}
+
+/// Stamp a filled disk of given pixel radius at point `p`, additively.
+/// Falloff is quadratic toward the edge (1 - r²/R²).
+fn stamp_disk(buf: &mut [u32], p: &LaserPoint, radius: i32, color: u32) {
+    let cx = laser_to_px(p.x, WIDTH) as i32;
+    let cy = laser_to_px(p.y, HEIGHT) as i32;
+    let r2 = (radius * radius) as f32;
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            let d2 = (dx * dx + dy * dy) as f32;
+            if d2 > r2 {
+                continue;
+            }
+            let x = cx + dx;
+            let y = cy + dy;
+            if x < 0 || x >= WIDTH as i32 || y < 0 || y >= HEIGHT as i32 {
+                continue;
+            }
+            let falloff = 1.0 - d2 / r2.max(1.0);
+            let scaled = scale_color(color, falloff);
+            let idx = y as usize * WIDTH + x as usize;
+            buf[idx] = add_color(buf[idx], scaled);
+        }
+    }
+}
+
+/// Scale an 0xRRGGBB color by a float factor, saturating to 255.
+fn scale_color(color: u32, factor: f32) -> u32 {
+    let r = (((color >> 16) & 0xFF) as f32 * factor).min(255.0) as u32;
+    let g = (((color >> 8) & 0xFF) as f32 * factor).min(255.0) as u32;
+    let b = ((color & 0xFF) as f32 * factor).min(255.0) as u32;
+    (r << 16) | (g << 8) | b
 }
 
 /// Additive color blend (saturating).

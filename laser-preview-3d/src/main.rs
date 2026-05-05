@@ -67,12 +67,24 @@ struct Uniforms {
 // Vertex 2 (P_{i+1}):   bary = (0, 0, 1)  → "γ slot"
 // In the fragment min(α, β, γ) is small at all 3 edges, large in the
 // interior. exp(−k·min) gives bright lines on the edges and dim center.
+//
+// `vel_comp` is per-point dwell-time / velocity compensation. The galvos
+// scan at a constant point rate (one ILDA point per dt). The segment
+// length |P_i − P_{i−1}| is therefore proportional to scan velocity, and
+// brightness per unit wall area scales as 1/velocity (slow scan → energy
+// concentrated; fast scan → energy spread thin). We precompute a
+// per-point factor REF_LEN/|ΔP| (clamped) and pass it as a vertex
+// attribute. The rasterizer interpolates it across the triangle, so a
+// segment that *enters* a corner slowly and *exits* fast brightens
+// asymmetrically — matching reality. Blanked points still contribute to
+// the velocity calc because they consume one dt of galvo travel time.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct LaserVertex {
     pos: [f32; 3],
     color: [f32; 3],
     bary: [f32; 3],
+    vel_comp: f32,
 }
 
 const SHADER: &str = r#"
@@ -392,12 +404,14 @@ struct VIn {
     @location(0) pos: vec3<f32>,
     @location(1) col: vec3<f32>,
     @location(2) bary: vec3<f32>,
+    @location(3) vel_comp: f32,
 }
 struct VOut {
     @builtin(position) p: vec4<f32>,
     @location(0) col: vec3<f32>,
     @location(1) world_pos: vec3<f32>,
     @location(2) bary: vec3<f32>,
+    @location(3) vel_comp: f32,
 }
 
 @vertex fn vs(in: VIn) -> VOut {
@@ -406,33 +420,57 @@ struct VOut {
     o.col = in.col;
     o.world_pos = in.pos;
     o.bary = in.bary;
+    o.vel_comp = in.vel_comp;
     return o;
 }
 
 @fragment fn fs(in: VOut) -> @location(0) vec4<f32> {
-    // (1) Beer-Lambert attenuation along the laser plane: at the source the
-    //     beam is at full brightness; at distance d from the source the
-    //     visible scattered intensity is original × exp(-σ·d). σ in par.y.
-    //     This stops long beams aimed past the camera from washing the
-    //     whole screen with their color — the far reaches of the triangle
-    //     are dimmed to ~zero.
+    // (1) Beer-Lambert attenuation along the laser plane (σ in par.y).
     let sigma = u.par.y;
-    let dist = distance(in.world_pos, u.src.xyz);
+    let to_frag_from_src = in.world_pos - u.src.xyz;
+    let dist = length(to_frag_from_src);
     let beer = exp(-sigma * dist);
 
-    // (2) Edge highlight via barycentric coordinates. min(α, β, γ) is 0 on
-    //     each of the three triangle edges and 1/3 at the centroid, so
-    //     exp(-k·min) is 1 on edges and falls off into the interior.
-    //     Edges represent: SOURCE→P_i and SOURCE→P_{i+1} (the volumetric
-    //     beams from the laser source — shared between adjacent triangles
-    //     so they accumulate to bright SPOKES); and P_i→P_{i+1} (the
-    //     "join the dots" line on the wall — the laser trace).
-    //     Concentrating brightness on edges instead of filling the interior
-    //     prevents the green wash from accumulated overlapping triangles.
+    // (2) Edge highlight via barycentric coordinates. Bright on the three
+    //     triangle edges (spokes from source, plus the wall-trace line),
+    //     dim in the interior — prevents the wash from accumulated
+    //     overlapping triangles.
     let edge_min = min(min(in.bary.x, in.bary.y), in.bary.z);
     let edge = exp(-edge_min * 25.0);
 
-    return vec4(in.col * beer * edge, 1.0);
+    // (3) Mie-style scattering phase. WITHOUT this, beams that point at
+    //     the camera are *darker* than perpendicular ones — the opposite
+    //     of physics. The cause: a swept-beam triangle whose source-edge
+    //     points at the camera is viewed edge-on, projecting to only a
+    //     few pixels; a perpendicular triangle is viewed face-on, covering
+    //     many. Pure rasterization weights total brightness by projected
+    //     area, which is the inverse of what scattering does.
+    //     Mie compensates: the per-pixel phase factor peaks for forward
+    //     scatter (beam aligned with view → fewer pixels but each MUCH
+    //     brighter) and dips for side scatter (more pixels each dimmer),
+    //     so the TOTAL brightness ends up matching real scattering.
+    //     beam_dir is the local direction the beam was pointing at this
+    //     fragment (varies smoothly across the triangle, between v_i and
+    //     v_{i+1}). view_dir is from camera to the fragment.
+    //     pow(|cos|, 4) * 0.9 + 0.1 = 10:1 forward/perpendicular ratio,
+    //     matching the original cone shader's phase term.
+    let beam_dir = to_frag_from_src / max(dist, 1e-4);
+    let view_dir = normalize(in.world_pos - u.cam.xyz);
+    let cos_t = abs(dot(beam_dir, view_dir));
+    let cos_t2 = cos_t * cos_t;
+    let phase = cos_t2 * cos_t2 * 0.9 + 0.1;
+
+    // (4) Laser source STRENGTH (par.w) — global brightness scale.
+    let strength = u.par.w;
+
+    // (5) Velocity compensation. Interpolated across the triangle from
+    //     per-point factors REF_LEN/|ΔP| (clamped on the CPU side). Slow
+    //     scan (short segment between successive ILDA points) → high
+    //     vel_comp → bright; fast scan → low → dim. Encodes the dwell-
+    //     time/area relationship that pure rasterization misses.
+    let vcomp = in.vel_comp;
+
+    return vec4(in.col * beer * edge * phase * strength * vcomp, 1.0);
 }
 "#;
 
@@ -711,6 +749,11 @@ impl State {
                     offset: 24, // 6 floats: pos + col
                     format: wgpu::VertexFormat::Float32x3,
                 },
+                wgpu::VertexAttribute {
+                    shader_location: 3,
+                    offset: 36, // 9 floats: pos + col + bary
+                    format: wgpu::VertexFormat::Float32,
+                },
             ],
         };
         let additive_blend = wgpu::BlendState {
@@ -951,10 +994,56 @@ impl State {
                 p.b as f32 / 255.0 * inten,
             ]
         };
+        // Velocity-compensation tunables. REF_LEN is the segment length
+        // (in world units, post-endpoint_world projection) at which
+        // vel_comp = 1.0 — i.e. the "neutral" scan speed. Shorter
+        // segments brighten up to MAX_COMP; longer segments darken down
+        // to MIN_COMP. Clamping prevents division blow-up when two
+        // consecutive points coincide (seg_len → 0) and avoids losing
+        // long-throw beams entirely.
+        const REF_LEN: f32 = 0.05;
+        const MIN_COMP: f32 = 0.05;
+        const MAX_COMP: f32 = 30.0;
+        // Minimum world-space spread for the wall-trace segment. Without
+        // this, a stopped galvo (successive identical points) emits a
+        // degenerate triangle with zero rasterized area — the corner is
+        // mathematically infinitely bright but covers zero pixels, so
+        // it's invisible. Real laser beams have nonzero angular width;
+        // we synthesize a minimum perpendicular spread so the triangle
+        // always has pixels for vel_comp to brighten.
+        const MIN_SPREAD: f32 = 0.012;
+
         self.laser_verts.clear();
         {
             let pts = self.points.lock().unwrap();
-            let max_pairs = (MAX_LASER_VERTS / 3).min(pts.len().saturating_sub(1));
+            let n = pts.len();
+            let max_pairs = (MAX_LASER_VERTS / 3).min(n.saturating_sub(1));
+
+            // Precompute per-point velocity compensation. v_comp[i] uses
+            // the segment from point i-1 to point i (the velocity at
+            // which the galvo *arrived* at point i). Blanked points are
+            // included in the time budget — even though they emit no
+            // light themselves, they still consume one dt of scan time,
+            // so they correctly contribute to the velocity at the next
+            // lit point. v_comp[0] falls back to neutral 1.0.
+            let mut v_comp: Vec<f32> = Vec::with_capacity(n);
+            let mut prev_pos: Option<[f32; 3]> = None;
+            for p in pts.iter() {
+                let pos = endpoint_world(p);
+                let comp = match prev_pos {
+                    Some(pp) => {
+                        let dx = pos[0] - pp[0];
+                        let dy = pos[1] - pp[1];
+                        let dz = pos[2] - pp[2];
+                        let seg_len = (dx * dx + dy * dy + dz * dz).sqrt();
+                        (REF_LEN / seg_len.max(1e-6)).clamp(MIN_COMP, MAX_COMP)
+                    }
+                    None => 1.0,
+                };
+                v_comp.push(comp);
+                prev_pos = Some(pos);
+            }
+
             for i in 0..max_pairs {
                 let a = &pts[i];
                 let b = &pts[i + 1];
@@ -968,22 +1057,76 @@ impl State {
                     (ca[1] + cb[1]) * 0.5,
                     (ca[2] + cb[2]) * 0.5,
                 ];
-                let pa = endpoint_world(a);
-                let pb = endpoint_world(b);
+                let pa_raw = endpoint_world(a);
+                let pb_raw = endpoint_world(b);
+                let comp_a = v_comp[i];
+                let comp_b = v_comp[i + 1];
+                let comp_s = (comp_a + comp_b) * 0.5;
+
+                // Force a minimum perpendicular spread so the triangle
+                // always rasterizes to nonzero area, even when the galvo
+                // is fully stopped (pa == pb).
+                let dx = pb_raw[0] - pa_raw[0];
+                let dy = pb_raw[1] - pa_raw[1];
+                let dz = pb_raw[2] - pa_raw[2];
+                let seg = (dx * dx + dy * dy + dz * dz).sqrt();
+                let (pa, pb) = if seg < MIN_SPREAD {
+                    let mid = [
+                        (pa_raw[0] + pb_raw[0]) * 0.5,
+                        (pa_raw[1] + pb_raw[1]) * 0.5,
+                        (pa_raw[2] + pb_raw[2]) * 0.5,
+                    ];
+                    let bx = mid[0] - SOURCE[0];
+                    let by = mid[1] - SOURCE[1];
+                    let bz = mid[2] - SOURCE[2];
+                    let bl = (bx * bx + by * by + bz * bz).sqrt().max(1e-6);
+                    let bnx = bx / bl;
+                    let bny = by / bl;
+                    let bnz = bz / bl;
+                    // Cross beam axis with world-up to get a perpendicular.
+                    // If the beam is near-vertical, fall back to world-X.
+                    let up = if bny.abs() < 0.9 {
+                        [0.0_f32, 1.0, 0.0]
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    };
+                    let perp = [
+                        bny * up[2] - bnz * up[1],
+                        bnz * up[0] - bnx * up[2],
+                        bnx * up[1] - bny * up[0],
+                    ];
+                    let pl = (perp[0] * perp[0]
+                        + perp[1] * perp[1]
+                        + perp[2] * perp[2])
+                        .sqrt()
+                        .max(1e-6);
+                    let h = MIN_SPREAD * 0.5;
+                    let off = [perp[0] / pl * h, perp[1] / pl * h, perp[2] / pl * h];
+                    (
+                        [mid[0] - off[0], mid[1] - off[1], mid[2] - off[2]],
+                        [mid[0] + off[0], mid[1] + off[1], mid[2] + off[2]],
+                    )
+                } else {
+                    (pa_raw, pb_raw)
+                };
+
                 self.laser_verts.push(LaserVertex {
                     pos: SOURCE,
                     color: cs,
                     bary: [1.0, 0.0, 0.0],
+                    vel_comp: comp_s,
                 });
                 self.laser_verts.push(LaserVertex {
                     pos: pa,
                     color: ca,
                     bary: [0.0, 1.0, 0.0],
+                    vel_comp: comp_a,
                 });
                 self.laser_verts.push(LaserVertex {
                     pos: pb,
                     color: cb,
                     bary: [0.0, 0.0, 1.0],
+                    vel_comp: comp_b,
                 });
             }
         }
@@ -1053,11 +1196,13 @@ impl State {
             cam_pos: [cam.x, cam.y, cam.z, t],
             source: [SOURCE[0], SOURCE[1], SOURCE[2], 0.0],
             // params: .x = fog, .y = Beer-Lambert σ for laser planes,
-            // .z = wall_z (kept for shader uses), .w = unused.
-            // σ = 0.18 gives ~50% brightness at the wall (~3.5u from src)
-            // and ~0.04% at BEAM_LEN (50u) — far parts of the triangles
-            // contribute negligibly, so beams concentrate near the source.
-            params: [1.0, 0.18, WALL_Z, 0.0],
+            // .z = wall_z (kept for shader uses),
+            // .w = laser source STRENGTH (global brightness scale for the
+            //      laser triangles). 1.0 was the prior baseline; set to 0.1
+            //      because at the prior baseline the spokes and wall trace
+            //      saturated to white in the additive HDR accumulation,
+            //      losing the green color and obscuring the pattern.
+            params: [1.0, 0.18, WALL_Z, 0.1],
             sl_apex,
             sl_axis,
             sl_color,
