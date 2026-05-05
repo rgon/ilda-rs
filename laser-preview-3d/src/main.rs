@@ -16,11 +16,16 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 const W: u32 = 800;
 const H: u32 = 800;
-const MAX_BEAMS: usize = 4096; // GPU buffer capacity
-const MAX_DISPLAY_BEAMS: usize = 192; // shader loop limit — keep low for integrated GPUs
 const WALL_Z: f32 = 2.5;
 const SOURCE: [f32; 3] = [0.0, -1.2, -1.0];
 const DISPLAY_BUF: usize = 4096;
+// Up to ~3 vertices per laser point (one triangle for each consecutive
+// pair, source vertex shared). With DISPLAY_BUF = 4096 points, we may
+// emit up to ~12k triangle vertices per frame.
+const MAX_LASER_VERTS: usize = DISPLAY_BUF * 3;
+// Laser beams extend this far past the conceptual wall — long enough to
+// pass the camera when a beam is aimed at it.
+const BEAM_LEN: f32 = 50.0;
 // Offscreen HDR render target. 16-bit float per channel = ~64K dynamic
 // range, plenty for our additive scene. Tone-mapping happens in a
 // post-process pass that reads from this texture.
@@ -46,13 +51,28 @@ struct Uniforms {
     sl4_axis: [f32; 4],  // searchlight 4: unit axis xyz, .w = length
     sl4_color: [f32; 4], // searchlight 4: rgb, .a = intensity
     sl4_inner: [f32; 4], // searchlight 4: .x = INNER half-angle (rest reserved)
+    vp: [[f32; 4]; 4],   // forward view-projection (used by the laser pipeline)
 }
 
+// Vertex format for the laser triangle pipeline. Each consecutive pair of
+// unblanked laser points emits one triangle (source, P_i, P_{i+1}) — the
+// surface the laser sweeps in 3D between two scanner positions.
+//
+// `bary` is the per-vertex barycentric weight, used in the fragment shader
+// to make triangle EDGES bright and INTERIORS dim. Without this, every
+// pixel inside the projected triangle contributes its full color, and
+// hundreds of overlapping triangles accumulate to a uniform color wash.
+// Vertex 0 (SOURCE):    bary = (1, 0, 0)  → "α slot"
+// Vertex 1 (P_i):       bary = (0, 1, 0)  → "β slot"
+// Vertex 2 (P_{i+1}):   bary = (0, 0, 1)  → "γ slot"
+// In the fragment min(α, β, γ) is small at all 3 edges, large in the
+// interior. exp(−k·min) gives bright lines on the edges and dim center.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct GpuBeam {
-    pos: [f32; 4], // end xyz, .w = intensity
-    col: [f32; 4], // rgb, .a = unused
+struct LaserVertex {
+    pos: [f32; 3],
+    color: [f32; 3],
+    bary: [f32; 3],
 }
 
 const SHADER: &str = r#"
@@ -74,11 +94,10 @@ struct Uniforms {
     sl4_axis: vec4<f32>,  // searchlight 4: .xyz unit axis, .w length
     sl4_color: vec4<f32>, // searchlight 4: .rgb color, .a intensity
     sl4_inner: vec4<f32>, // searchlight 4: .x inner half-angle
+    vp: mat4x4<f32>,      // forward view-projection (laser pipeline)
 }
-struct Beam { pos: vec4<f32>, col: vec4<f32> }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
-@group(0) @binding(1) var<storage, read> beams: array<Beam>;
 
 struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> }
 
@@ -248,73 +267,15 @@ fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) ->
     let w = u.inv_vp * ndc;
     let ro = u.cam.xyz;
     let rd = normalize(w.xyz / w.w - ro);
-    let src = u.src.xyz;
-    let n = u32(u.src.w);
     let fog = u.par.x;
     let time = u.cam.w;
 
     // Dark background
     var c = vec3(0.003, 0.003, 0.010);
 
-    // Accumulate beam contributions as volumetric cones.
-    // Each beam is a cone from source (point) to endpoint (wall).
-    // The glow width scales with s (position along beam): tight at source,
-    // wide at wall — adjacent beams merge into a smooth light volume.
-    //
-    // Mie forward scattering: beams aimed toward or away from the camera
-    // appear brighter than beams perpendicular to the view direction.
-    // Phase function: phase = 0.5 + 0.5 * cos²θ  (simplified Mie lobe)
-    // where θ is the angle between the view ray and the beam axis.
-    //
-    // Cost per frame: MAX_DISPLAY_BEAMS * (W*H) * ~30 FLOPS
-    //   192 beams * 640K px * 30 = ~3.7 GFLOPS/frame
-    var bc = vec3(0.0);
-    for (var i = 0u; i < n; i++) {
-        let b = beams[i];
-        let end = b.pos.xyz;
-        let inten = b.pos.w;
-        if inten < 0.01 { continue; }
-
-        let r = seg_dsq(ro, rd, src, end);
-        let dsq = r.x;
-        let s = r.z;   // 0 = at source, 1 = at wall
-
-        // Beam divergence: cone widens from source to wall.
-        // spread² divides dsq, making glow wider at larger s.
-        let spread = max(s, 0.02);
-        let adj_dsq = dsq / (spread * spread);
-
-        // Three-layer glow on the cone cross-section.
-        // Higher decay constants = narrower beam cross-section.
-        let core = exp(-adj_dsq * 18000.0) * 0.9;
-        let mid  = exp(-adj_dsq * 2500.0)  * 0.04;
-        let haze = exp(-adj_dsq * 180.0)   * 0.006;
-
-        // Fog turbulence
-        let turb = 0.8 + 0.2 * hash3(end * 7.0 + vec3(time * 0.3));
-
-        // Symmetric directional Mie-like scattering: beams aligned with the
-        // view (toward OR away from camera) appear much brighter than beams
-        // perpendicular to the view.
-        //
-        // Two factors combined:
-        // (1) Steep symmetric phase function: pow(|cos|, 4) * 0.9 + 0.1.
-        // (2) Path-length factor 1/|sin(angle)| approximating the volumetric
-        //     integral along the view ray. A view ray parallel to a beam
-        //     traverses much more of the beam's glow volume; a perpendicular
-        //     ray crosses it in an instant. Without this, collinear beams
-        //     project onto few pixels and look dark despite high phase —
-        //     which is what made the previous formula appear inverted.
-        let beam_unit = normalize(end - src);
-        let cos_t = abs(dot(rd, beam_unit));
-        let cos_t2 = cos_t * cos_t;
-        let phase = cos_t2 * cos_t2 * 0.9 + 0.1;
-        let path = inverseSqrt(max(1.0 - cos_t2, 0.025)); // 1.0 (perp) → ~6.3 (aligned)
-
-        bc += b.col.rgb * (core + mid + haze * turb) * inten * fog * phase * path;
-    }
-
-    c += bc;
+    // Laser beams are no longer iterated per-pixel — they're rasterized as
+    // additive triangles by a separate pipeline (see LASER_SHADER) drawn
+    // into the same HDR target after this fullscreen pass completes.
 
     // Searchlight cones — wide, panning beams treated as fat segments
     // along their axis. Same closed-form primitive as the laser beams,
@@ -396,6 +357,82 @@ fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) ->
     // Output linear HDR (no tone-mapping or gamma here — that happens in
     // the post-process tonemap pass that reads this Rgba16Float target).
     return vec4(max(c, vec3(0.0)), 1.0);
+}
+"#;
+
+// Laser triangle pipeline. Each consecutive pair of unblanked laser points
+// produces one triangle (source, P_i, P_{i+1}) — the swept surface the
+// galvos trace between two scanner positions. We rasterize them with
+// additive blending into the same HDR target the scene shader writes to.
+// This replaces the in-shader iteration over a beam list, which couldn't
+// scale past ~200 beams on integrated GPUs. With rasterization the cost
+// is bounded by the (typically small) screen coverage per triangle, not
+// by full-screen iteration count.
+//
+// The vertex shader uses `u.vp` (the forward MVP); the fragment shader is
+// trivial — vertex colors are interpolated and output as linear HDR.
+const LASER_SHADER: &str = r#"
+struct Uniforms {
+    inv_vp: mat4x4<f32>,
+    cam: vec4<f32>,
+    src: vec4<f32>,
+    par: vec4<f32>,
+    sl_apex: vec4<f32>,  sl_axis: vec4<f32>,  sl_color: vec4<f32>,
+    sl2_apex: vec4<f32>, sl2_axis: vec4<f32>, sl2_color: vec4<f32>,
+    sl3_apex: vec4<f32>, sl3_axis: vec4<f32>, sl3_color: vec4<f32>,
+    sl4_apex: vec4<f32>, sl4_axis: vec4<f32>, sl4_color: vec4<f32>, sl4_inner: vec4<f32>,
+    vp: mat4x4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+// par.y is reused here as Beer-Lambert σ for the laser planes.
+// (par.x is fog; par.z is wall_z; par.w was unused.)
+
+struct VIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) col: vec3<f32>,
+    @location(2) bary: vec3<f32>,
+}
+struct VOut {
+    @builtin(position) p: vec4<f32>,
+    @location(0) col: vec3<f32>,
+    @location(1) world_pos: vec3<f32>,
+    @location(2) bary: vec3<f32>,
+}
+
+@vertex fn vs(in: VIn) -> VOut {
+    var o: VOut;
+    o.p = u.vp * vec4(in.pos, 1.0);
+    o.col = in.col;
+    o.world_pos = in.pos;
+    o.bary = in.bary;
+    return o;
+}
+
+@fragment fn fs(in: VOut) -> @location(0) vec4<f32> {
+    // (1) Beer-Lambert attenuation along the laser plane: at the source the
+    //     beam is at full brightness; at distance d from the source the
+    //     visible scattered intensity is original × exp(-σ·d). σ in par.y.
+    //     This stops long beams aimed past the camera from washing the
+    //     whole screen with their color — the far reaches of the triangle
+    //     are dimmed to ~zero.
+    let sigma = u.par.y;
+    let dist = distance(in.world_pos, u.src.xyz);
+    let beer = exp(-sigma * dist);
+
+    // (2) Edge highlight via barycentric coordinates. min(α, β, γ) is 0 on
+    //     each of the three triangle edges and 1/3 at the centroid, so
+    //     exp(-k·min) is 1 on edges and falls off into the interior.
+    //     Edges represent: SOURCE→P_i and SOURCE→P_{i+1} (the volumetric
+    //     beams from the laser source — shared between adjacent triangles
+    //     so they accumulate to bright SPOKES); and P_i→P_{i+1} (the
+    //     "join the dots" line on the wall — the laser trace).
+    //     Concentrating brightness on edges instead of filling the interior
+    //     prevents the green wash from accumulated overlapping triangles.
+    let edge_min = min(min(in.bary.x, in.bary.y), in.bary.z);
+    let edge = exp(-edge_min * 25.0);
+
+    return vec4(in.col * beer * edge, 1.0);
 }
 "#;
 
@@ -520,8 +557,12 @@ struct State {
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
     ubuf: wgpu::Buffer,
-    bbuf: wgpu::Buffer,
     bg: wgpu::BindGroup,
+    // Laser triangle pipeline (rasterized, additive HDR)
+    laser_pipeline: wgpu::RenderPipeline,
+    laser_vbuf: wgpu::Buffer,
+    // Reusable CPU staging buffer for laser vertices.
+    laser_verts: Vec<LaserVertex>,
     // HDR offscreen target + tone-map pass
     hdr_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
@@ -599,30 +640,19 @@ impl State {
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
 
+        // Single uniform binding shared by the scene and laser pipelines.
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
+            label: Some("scene-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
+                count: None,
+            }],
         });
 
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -648,6 +678,77 @@ impl State {
                 compilation_options: Default::default(),
             }),
             primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // ---- Laser triangle pipeline ----
+        // Reuses the same uniform buffer (shares the scene's `bgl` and `pl`),
+        // but takes vertices from a vertex buffer (LaserVertex) and uses
+        // additive blending into the HDR target.
+        let laser_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("laser-shader"),
+            source: wgpu::ShaderSource::Wgsl(LASER_SHADER.into()),
+        });
+        let laser_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<LaserVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    shader_location: 0,
+                    offset: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    shader_location: 1,
+                    offset: 12, // 3 floats: pos
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    shader_location: 2,
+                    offset: 24, // 6 floats: pos + col
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+            ],
+        };
+        let additive_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let laser_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("laser-pipeline"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &laser_shader,
+                entry_point: Some("vs"),
+                buffers: &[laser_vertex_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &laser_shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(additive_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None, // emissive sheets, viewable from either side
+                ..Default::default()
+            },
             depth_stencil: None,
             multisample: Default::default(),
             multiview: None,
@@ -719,30 +820,26 @@ impl State {
         });
 
         let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
+            label: Some("uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bbuf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (MAX_BEAMS * std::mem::size_of::<GpuBeam>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        // Laser triangle vertex buffer. Sized for the worst case: every
+        // point in DISPLAY_BUF participating in two triangles.
+        let laser_vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("laser-vbuf"),
+            size: (MAX_LASER_VERTS * std::mem::size_of::<LaserVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
+            label: Some("scene-bg"),
             layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: ubuf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: bbuf.as_entire_binding(),
-                },
-            ],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ubuf.as_entire_binding(),
+            }],
         });
 
         let hdr_view = create_hdr_view(&device, config.width, config.height);
@@ -762,8 +859,10 @@ impl State {
             config,
             pipeline,
             ubuf,
-            bbuf,
             bg,
+            laser_pipeline,
+            laser_vbuf,
+            laser_verts: Vec::with_capacity(MAX_LASER_VERTS),
             hdr_view,
             sampler,
             tonemap_pipeline,
@@ -817,46 +916,78 @@ impl State {
         let vp = Mat4::perspective_rh(55f32.to_radians(), aspect, 0.1, 50.0)
             * Mat4::look_at_rh(cam, center, Vec3::Y);
 
-        // Convert points → GPU beams (subsample to keep shader load manageable).
+        // Build the laser triangle list. For each consecutive pair of
+        // unblanked points, emit one triangle (SOURCE, P_i, P_{i+1}) — the
+        // surface the beam sweeps in 3D between two scanner positions.
+        // Vertex color = laser color × intensity (linear HDR brightness).
+        // The source vertex inherits the AVERAGE of the two endpoint colors,
+        // which is the natural choice for scattered light: the swept beam
+        // along this segment emits roughly that color, and additive
+        // blending across many adjacent triangles correctly accumulates the
+        // total scattered brightness at the apex.
         //
-        // Beam endpoints used to sit on the conceptual "wall" at z = WALL_Z;
-        // those beams stopped just past the wall position. We now extend each
-        // beam by computing its direction from source to wall-point, then
-        // pushing the endpoint BEAM_LEN units along that direction. Result:
-        // when a beam happens to point at the camera (orbit radius ~5 from
-        // origin, max ~6.5 from source), the beam visibly continues past it.
-        const BEAM_LEN: f32 = 50.0;
-        let beams: Vec<GpuBeam> = {
-            let pts = self.points.lock().unwrap();
-            let visible: Vec<&LaserPoint> =
-                pts.iter().filter(|p| !p.is_blanked()).collect();
-            let stride = (visible.len() / MAX_DISPLAY_BEAMS).max(1);
-            visible
-                .iter()
-                .step_by(stride)
-                .take(MAX_DISPLAY_BEAMS)
-                .map(|p| {
-                    let tx = p.x as f32 / 32767.0 * 1.5;
-                    let ty = p.y as f32 / 32767.0 * 1.5;
-                    let dx = tx - SOURCE[0];
-                    let dy = ty - SOURCE[1];
-                    let dz = WALL_Z - SOURCE[2];
-                    let inv_len = 1.0 / (dx * dx + dy * dy + dz * dz).sqrt();
-                    let ex = SOURCE[0] + dx * inv_len * BEAM_LEN;
-                    let ey = SOURCE[1] + dy * inv_len * BEAM_LEN;
-                    let ez = SOURCE[2] + dz * inv_len * BEAM_LEN;
-                    GpuBeam {
-                        pos: [ex, ey, ez, p.intensity as f32 / 255.0],
-                        col: [
-                            p.r as f32 / 255.0,
-                            p.g as f32 / 255.0,
-                            p.b as f32 / 255.0,
-                            0.0,
-                        ],
-                    }
-                })
-                .collect()
+        // Per-beam endpoint world position: extend BEAM_LEN units from the
+        // source along the direction (target − source), where target is the
+        // ILDA point lifted to z = WALL_Z. This makes beams visibly extend
+        // past the camera when they point at it.
+        let endpoint_world = |p: &LaserPoint| -> [f32; 3] {
+            let tx = p.x as f32 / 32767.0 * 1.5;
+            let ty = p.y as f32 / 32767.0 * 1.5;
+            let dx = tx - SOURCE[0];
+            let dy = ty - SOURCE[1];
+            let dz = WALL_Z - SOURCE[2];
+            let inv_len = 1.0 / (dx * dx + dy * dy + dz * dz).sqrt();
+            [
+                SOURCE[0] + dx * inv_len * BEAM_LEN,
+                SOURCE[1] + dy * inv_len * BEAM_LEN,
+                SOURCE[2] + dz * inv_len * BEAM_LEN,
+            ]
         };
+        let laser_color = |p: &LaserPoint| -> [f32; 3] {
+            let inten = p.intensity as f32 / 255.0;
+            [
+                p.r as f32 / 255.0 * inten,
+                p.g as f32 / 255.0 * inten,
+                p.b as f32 / 255.0 * inten,
+            ]
+        };
+        self.laser_verts.clear();
+        {
+            let pts = self.points.lock().unwrap();
+            let max_pairs = (MAX_LASER_VERTS / 3).min(pts.len().saturating_sub(1));
+            for i in 0..max_pairs {
+                let a = &pts[i];
+                let b = &pts[i + 1];
+                if a.is_blanked() || b.is_blanked() {
+                    continue;
+                }
+                let ca = laser_color(a);
+                let cb = laser_color(b);
+                let cs = [
+                    (ca[0] + cb[0]) * 0.5,
+                    (ca[1] + cb[1]) * 0.5,
+                    (ca[2] + cb[2]) * 0.5,
+                ];
+                let pa = endpoint_world(a);
+                let pb = endpoint_world(b);
+                self.laser_verts.push(LaserVertex {
+                    pos: SOURCE,
+                    color: cs,
+                    bary: [1.0, 0.0, 0.0],
+                });
+                self.laser_verts.push(LaserVertex {
+                    pos: pa,
+                    color: ca,
+                    bary: [0.0, 1.0, 0.0],
+                });
+                self.laser_verts.push(LaserVertex {
+                    pos: pb,
+                    color: cb,
+                    bary: [0.0, 0.0, 1.0],
+                });
+            }
+        }
+        let laser_vert_count = self.laser_verts.len() as u32;
 
         // Searchlight 1 (diffuse, warm): apex above the laser source, axis
         // sweeping in the horizontal plane (continuous yaw, never reverses)
@@ -920,8 +1051,13 @@ impl State {
         let uniforms = Uniforms {
             inv_vp: vp.inverse().to_cols_array_2d(),
             cam_pos: [cam.x, cam.y, cam.z, t],
-            source: [SOURCE[0], SOURCE[1], SOURCE[2], beams.len() as f32],
-            params: [1.0, 1.0, WALL_Z, 0.0],
+            source: [SOURCE[0], SOURCE[1], SOURCE[2], 0.0],
+            // params: .x = fog, .y = Beer-Lambert σ for laser planes,
+            // .z = wall_z (kept for shader uses), .w = unused.
+            // σ = 0.18 gives ~50% brightness at the wall (~3.5u from src)
+            // and ~0.04% at BEAM_LEN (50u) — far parts of the triangles
+            // contribute negligibly, so beams concentrate near the source.
+            params: [1.0, 0.18, WALL_Z, 0.0],
             sl_apex,
             sl_axis,
             sl_color,
@@ -935,12 +1071,16 @@ impl State {
             sl4_axis,
             sl4_color,
             sl4_inner,
+            vp: vp.to_cols_array_2d(),
         };
         self.queue
             .write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&uniforms));
-        if !beams.is_empty() {
-            self.queue
-                .write_buffer(&self.bbuf, 0, bytemuck::cast_slice(&beams));
+        if laser_vert_count > 0 {
+            self.queue.write_buffer(
+                &self.laser_vbuf,
+                0,
+                bytemuck::cast_slice(&self.laser_verts),
+            );
         }
 
         // Draw
@@ -959,6 +1099,9 @@ impl State {
         let mut enc = self.device.create_command_encoder(&Default::default());
 
         // Pass 1: scene → HDR offscreen target (linear, unbounded radiance).
+        // Both pipelines bind the same uniform buffer; the second pipeline
+        // uses additive blending so it accumulates onto the scene shader's
+        // output rather than overwriting it.
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene-pass"),
@@ -972,9 +1115,17 @@ impl State {
                 })],
                 ..Default::default()
             });
+            // Cones, background, bloom (full-screen triangle)
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bg, &[]);
             pass.draw(0..3, 0..1);
+            // Laser swept-beam triangles (additive)
+            if laser_vert_count > 0 {
+                pass.set_pipeline(&self.laser_pipeline);
+                pass.set_bind_group(0, &self.bg, &[]);
+                pass.set_vertex_buffer(0, self.laser_vbuf.slice(..));
+                pass.draw(0..laser_vert_count, 0..1);
+            }
         }
 
         // Pass 2: HDR → surface, applying Reinhard tone-map + gamma.
@@ -1006,8 +1157,9 @@ impl State {
         let elapsed = now.duration_since(self.fps_time).as_secs_f32();
         if elapsed >= 1.0 {
             let fps = self.frame_count as f32 / elapsed;
-            let n_beams = self.points.lock().unwrap().iter().filter(|p| !p.is_blanked()).count();
-            eprintln!("FPS: {fps:.0}  beams: {n_beams}");
+            let n_pts = self.points.lock().unwrap().len();
+            let n_tris = self.laser_verts.len() / 3;
+            eprintln!("FPS: {fps:.0}  pts: {n_pts}  tris: {n_tris}");
             self.frame_count = 0;
             self.fps_time = now;
         }
