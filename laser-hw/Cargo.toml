@@ -1,0 +1,8 @@
+[package]
+name = "laser-hw"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+laser-protocol = { path = "../laser-protocol" }
+embedded-hal = "1.0"
