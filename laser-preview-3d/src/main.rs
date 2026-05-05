@@ -599,9 +599,12 @@ fn luma(c: vec3<f32>) -> f32 {
     let lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
     let range = lMax - lMin;
 
-    // Below-threshold pixels are flat → no AA needed.
-    let EDGE_THRESHOLD_MIN: f32 = 0.0312;
-    let EDGE_THRESHOLD: f32     = 0.125;
+    // Aggressive thresholds: catch lower-contrast edges than the
+    // standard FXAA Console preset. Halved relative to the canonical
+    // values (0.0312 / 0.125) — picks up faint laser-streak silhouettes
+    // and the cone-against-wall horizon that would otherwise pass.
+    let EDGE_THRESHOLD_MIN: f32 = 0.0156;
+    let EDGE_THRESHOLD:     f32 = 0.0625;
     if range < max(EDGE_THRESHOLD_MIN, lMax * EDGE_THRESHOLD) {
         return vec4<f32>(rgbM, 1.0);
     }
@@ -615,11 +618,13 @@ fn luma(c: vec3<f32>) -> f32 {
     dir.y =  ((lNW + lSW) - (lNE + lSE));
 
     // Normalize: divide by min component, scaled by a luma-dependent
-    // reduction so dim regions don't get over-blurred. Span clamp keeps
-    // the search radius bounded to a few texels.
-    let REDUCE_MUL: f32 = 0.125;
+    // reduction so dim regions don't get over-blurred. Halved REDUCE_MUL
+    // and doubled SPAN_MAX vs the standard preset → the directional
+    // offset is bigger, the tangent search reaches further, and the
+    // resulting smoothing is visibly stronger.
+    let REDUCE_MUL: f32 = 0.0625;
     let REDUCE_MIN: f32 = 0.0078125; // 1/128
-    let SPAN_MAX:   f32 = 8.0;
+    let SPAN_MAX:   f32 = 16.0;
     let reduce = max(REDUCE_MIN, (lNW + lNE + lSW + lSE) * 0.25 * REDUCE_MUL);
     let scale = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
     dir = clamp(dir * scale, vec2<f32>(-SPAN_MAX), vec2<f32>(SPAN_MAX)) * texel;
@@ -635,12 +640,30 @@ fn luma(c: vec3<f32>) -> f32 {
     );
     let lB = luma(rgbB);
 
-    // The 4-tap average can drift outside the local luma range when the
-    // edge curves; in that case fall back to the safer 2-tap result.
+    // Pick the 4-tap result when its luma is in-range, else the safer
+    // 2-tap. (The 4-tap can drift outside [lMin, lMax] on curved edges.)
+    var fxaa_rgb: vec3<f32>;
     if lB < lMin || lB > lMax {
-        return vec4<f32>(rgbA, 1.0);
+        fxaa_rgb = rgbA;
+    } else {
+        fxaa_rgb = rgbB;
     }
-    return vec4<f32>(rgbB, 1.0);
+
+    // Subpixel anti-aliasing — the FXAA 3.11 Quality "subpix" term.
+    // Mixes the FXAA result toward a 4-corner-neighbor average when the
+    // center pixel deviates strongly from its surroundings. This is the
+    // path that softens *thin bright features* (single-pixel laser
+    // strokes, high-frequency speckle): they have a high
+    // |lumaAvg − lM| / range ratio, which the directional FXAA above
+    // can't help — it only blurs along the detected edge tangent, not
+    // across the line. SUBPIX_BLEND = 0.75 is at the high end of the
+    // useful range; 1.0 would over-blur.
+    let SUBPIX_BLEND: f32 = 0.75;
+    let lumaAvg4 = (lNW + lNE + lSW + lSE) * 0.25;
+    let subpix = clamp(abs(lumaAvg4 - lM) / max(range, 1e-4), 0.0, 1.0)
+        * SUBPIX_BLEND;
+    let avg4 = (rgbNW + rgbNE + rgbSW + rgbSE) * 0.25;
+    return vec4<f32>(mix(fxaa_rgb, avg4, subpix), 1.0);
 }
 "#;
 
