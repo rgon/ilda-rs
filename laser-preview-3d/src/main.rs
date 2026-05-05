@@ -42,6 +42,10 @@ struct Uniforms {
     sl3_apex: [f32; 4],  // searchlight 3 (wide blue, horizontal): apex xyz, .w = half-angle
     sl3_axis: [f32; 4],  // searchlight 3: unit axis xyz, .w = length
     sl3_color: [f32; 4], // searchlight 3: rgb, .a = intensity
+    sl4_apex: [f32; 4],  // searchlight 4 (donut): apex xyz, .w = OUTER half-angle
+    sl4_axis: [f32; 4],  // searchlight 4: unit axis xyz, .w = length
+    sl4_color: [f32; 4], // searchlight 4: rgb, .a = intensity
+    sl4_inner: [f32; 4], // searchlight 4: .x = INNER half-angle (rest reserved)
 }
 
 #[repr(C)]
@@ -66,6 +70,10 @@ struct Uniforms {
     sl3_apex: vec4<f32>,  // searchlight 3: .xyz apex, .w half-angle
     sl3_axis: vec4<f32>,  // searchlight 3: .xyz unit axis, .w length
     sl3_color: vec4<f32>, // searchlight 3: .rgb color, .a intensity
+    sl4_apex: vec4<f32>,  // searchlight 4 (donut): .xyz apex, .w outer half-angle
+    sl4_axis: vec4<f32>,  // searchlight 4: .xyz unit axis, .w length
+    sl4_color: vec4<f32>, // searchlight 4: .rgb color, .a intensity
+    sl4_inner: vec4<f32>, // searchlight 4: .x inner half-angle
 }
 struct Beam { pos: vec4<f32>, col: vec4<f32> }
 
@@ -134,6 +142,80 @@ fn cone_params(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>,
     let path = inverseSqrt(max(1.0 - cos_a2, 0.025));
     let falloff = 1.0 / (1.0 + s * s * 8.0);
     return vec2(radial, phase * path * falloff);
+}
+
+// Path length of a ray inside a cone's *interior volume* (bounded apex→tip).
+// Solves the cone-surface quadratic A·t² + B·t + C = 0 from the implicit
+// equation cos²(α)·|v|² = v_axial² with v = ro+t·rd − apex, then clips the
+// "inside" interval to:
+//   - the ray (t ≥ 0)
+//   - the forward axial range (0 ≤ axial(t) ≤ len), excluding the mirror cone
+// The interpretation flips with the sign of A:
+//   A > 0 (ray more perpendicular than half-angle): inside is between the
+//          quadratic's two roots — the standard "ray crosses the cone twice".
+//   A < 0 (ray steeper-along-axis than the half-angle): inside is OUTSIDE
+//          the roots — the ray is mostly inside the cone, briefly leaving
+//          through the surface.
+//   A ≈ 0: degenerate, treat linearly.
+fn cone_path_len(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>,
+                 half_ang: f32, len: f32) -> f32 {
+    let f = ro - apex;
+    let ed = dot(axis, rd);
+    let ef = dot(axis, f);
+    let df = dot(rd, f);
+    let ff = dot(f, f);
+    let ca = cos(half_ang);
+    let ca2 = ca * ca;
+    let A = ca2 - ed * ed;
+    let B = 2.0 * (ca2 * df - ef * ed);
+    let C = ca2 * ff - ef * ef;
+
+    // Forward axial range: t s.t. 0 ≤ ef + t·ed ≤ len, AND t ≥ 0 (ray).
+    var t_lo: f32 = 0.0;
+    var t_hi: f32 = 1.0e10;
+    if abs(ed) > 1e-6 {
+        let ta = -ef / ed;
+        let tb = (len - ef) / ed;
+        t_lo = max(0.0, min(ta, tb));
+        t_hi = max(ta, tb);
+    } else if ef < 0.0 || ef > len {
+        return 0.0;
+    }
+    if t_hi <= t_lo { return 0.0; }
+
+    let disc = B * B - 4.0 * A * C;
+
+    // Degenerate A ≈ 0 — linear case
+    if abs(A) < 1e-6 {
+        if abs(B) < 1e-6 {
+            return select(0.0, t_hi - t_lo, C < 0.0);
+        }
+        let tr = -C / B;
+        if B > 0.0 { return max(0.0, min(tr, t_hi) - t_lo); }
+        else { return max(0.0, t_hi - max(tr, t_lo)); }
+    }
+
+    if disc < 0.0 {
+        // No real roots — quadratic has constant sign. A<0 ⇒ always inside,
+        // A>0 ⇒ always outside.
+        return select(0.0, t_hi - t_lo, A < 0.0);
+    }
+
+    let sd = sqrt(disc);
+    let r1 = (-B - sd) / (2.0 * A);
+    let r2 = (-B + sd) / (2.0 * A);
+    let lo = min(r1, r2);
+    let hi = max(r1, r2);
+
+    if A > 0.0 {
+        // Inside is [lo, hi] ∩ axial range
+        return max(0.0, min(hi, t_hi) - max(lo, t_lo));
+    } else {
+        // Inside is (axial range) \ [lo, hi]
+        let total = t_hi - t_lo;
+        let hole = max(0.0, min(hi, t_hi) - max(lo, t_lo));
+        return total - hole;
+    }
 }
 
 // Full-screen bloom contribution from a cone. When the cone's axis is aimed
@@ -265,6 +347,30 @@ fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) ->
     let p3 = cone_params(ro, rd, u.sl3_apex.xyz, u.sl3_axis.xyz, u.sl3_apex.w, u.sl3_axis.w);
     let d3 = exp(-p3.x * p3.x * 1.5);
     c += u.sl3_color.rgb * u.sl3_color.a * d3 * p3.y * fog;
+
+    // Searchlight 4: donut. Bright between two concentric cones, dark in
+    // the inner one. The closest-point-on-axis approximation used for the
+    // filled cones doesn't work here: a side-view ray passing THROUGH the
+    // donut has its nearest point on the axis (in the hole), so a radial
+    // test classifies it dark even though the ray actually traverses the
+    // bright annular volume on entry and exit. Result: only "grazing"
+    // rays (nearest point on a cone wall) light up — the V-outline artifact.
+    //
+    // Proper fix: compute the ray's actual path length through the bright
+    // volume = path_in_outer_cone − path_in_inner_cone. cone_path_len does
+    // a closed-form ray↔cone intersection. Density is proportional to that
+    // length, so a ray crossing the donut at any depth lights up; a ray
+    // straight down the axial hole stays dark; a ray entirely outside the
+    // outer cone stays dark.
+    let outer_path = cone_path_len(ro, rd, u.sl4_apex.xyz, u.sl4_axis.xyz, u.sl4_apex.w, u.sl4_axis.w);
+    let inner_path = cone_path_len(ro, rd, u.sl4_apex.xyz, u.sl4_axis.xyz, u.sl4_inner.x, u.sl4_axis.w);
+    let donut_path = max(0.0, outer_path - inner_path);
+    let d4 = donut_path * 0.6; // brightness scale
+    // Mie-style phase only (no 1/sin path factor — the integral above already
+    // captures volumetric path length, so adding 1/sin would double-count).
+    let cos4 = abs(dot(rd, u.sl4_axis.xyz));
+    let phase4 = 0.6 + 0.4 * cos4 * cos4;
+    c += u.sl4_color.rgb * u.sl4_color.a * d4 * phase4 * fog;
 
     // Full-screen bloom — when a cone is aimed at the camera, the entire
     // image picks up its color. Scaled per cone by an arbitrary factor so
@@ -656,8 +762,10 @@ impl State {
             frame_count: 0,
             fps_time: Instant::now(),
             points: pts,
+            // Initial look direction: forward (-Z) and slightly down — same
+            // view as the previous orbit camera at default settings.
             yaw: 0.0,
-            pitch: 0.2,
+            pitch: -0.4,
             mouse_down: false,
             last_mouse: None,
         }
@@ -685,19 +793,28 @@ impl State {
         let t = self.t0.elapsed().as_secs_f32();
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
 
-        // Camera from spherical coordinates controlled by mouse drag.
-        // yaw = horizontal angle, pitch = elevation angle.
-        let r = 5.0_f32;
-        let cam = Vec3::new(
-            self.yaw.sin() * r * self.pitch.cos(),
-            r * self.pitch.sin() + 1.0,
-            self.yaw.cos() * r * self.pitch.cos() - 0.5,
+        // FPS-style camera: position is fixed; yaw/pitch rotate the view
+        // direction around the camera itself instead of orbiting a scene
+        // center. Mouse drag changes where you look from a stationary head.
+        let cam = Vec3::new(0.0, 2.0, 4.5);
+        let dir = Vec3::new(
+            self.yaw.sin() * self.pitch.cos(),
+            self.pitch.sin(),
+            -self.yaw.cos() * self.pitch.cos(),
         );
-        let center = Vec3::new(0.0, 0.0, WALL_Z * 0.4);
+        let center = cam + dir;
         let vp = Mat4::perspective_rh(55f32.to_radians(), aspect, 0.1, 50.0)
             * Mat4::look_at_rh(cam, center, Vec3::Y);
 
-        // Convert points → GPU beams (subsample to keep shader load manageable)
+        // Convert points → GPU beams (subsample to keep shader load manageable).
+        //
+        // Beam endpoints used to sit on the conceptual "wall" at z = WALL_Z;
+        // those beams stopped just past the wall position. We now extend each
+        // beam by computing its direction from source to wall-point, then
+        // pushing the endpoint BEAM_LEN units along that direction. Result:
+        // when a beam happens to point at the camera (orbit radius ~5 from
+        // origin, max ~6.5 from source), the beam visibly continues past it.
+        const BEAM_LEN: f32 = 50.0;
         let beams: Vec<GpuBeam> = {
             let pts = self.points.lock().unwrap();
             let visible: Vec<&LaserPoint> =
@@ -707,19 +824,25 @@ impl State {
                 .iter()
                 .step_by(stride)
                 .take(MAX_DISPLAY_BEAMS)
-                .map(|p| GpuBeam {
-                    pos: [
-                        p.x as f32 / 32767.0 * 1.5,
-                        p.y as f32 / 32767.0 * 1.5,
-                        WALL_Z,
-                        p.intensity as f32 / 255.0,
-                    ],
-                    col: [
-                        p.r as f32 / 255.0,
-                        p.g as f32 / 255.0,
-                        p.b as f32 / 255.0,
-                        0.0,
-                    ],
+                .map(|p| {
+                    let tx = p.x as f32 / 32767.0 * 1.5;
+                    let ty = p.y as f32 / 32767.0 * 1.5;
+                    let dx = tx - SOURCE[0];
+                    let dy = ty - SOURCE[1];
+                    let dz = WALL_Z - SOURCE[2];
+                    let inv_len = 1.0 / (dx * dx + dy * dy + dz * dz).sqrt();
+                    let ex = SOURCE[0] + dx * inv_len * BEAM_LEN;
+                    let ey = SOURCE[1] + dy * inv_len * BEAM_LEN;
+                    let ez = SOURCE[2] + dz * inv_len * BEAM_LEN;
+                    GpuBeam {
+                        pos: [ex, ey, ez, p.intensity as f32 / 255.0],
+                        col: [
+                            p.r as f32 / 255.0,
+                            p.g as f32 / 255.0,
+                            p.b as f32 / 255.0,
+                            0.0,
+                        ],
+                    }
                 })
                 .collect()
         };
@@ -765,6 +888,23 @@ impl State {
         let sl3_axis = [0.0, sl3_tilt.sin(), sl3_tilt.cos(), 5.5_f32];
         let sl3_color = [0.0, 0.0, 1.0, 0.35_f32]; // pure blue
 
+        // Searchlight 4 (donut): a hollow cone — bright ring instead of
+        // filled disk. Slowly pans yaw, slight downward tilt. Magenta to
+        // distinguish from the other three.
+        let sl4_yaw = t * 0.3 + 1.5;
+        let sl4_tilt = -0.15_f32;
+        let sl4_outer_ang = 0.18_f32; // ~10.3°
+        let sl4_inner_ang = 0.11_f32; // ~6.3°  (ring is between these two)
+        let sl4_apex = [0.7, 1.2, 0.4, sl4_outer_ang];
+        let sl4_axis = [
+            sl4_yaw.sin() * sl4_tilt.cos(),
+            sl4_tilt.sin(),
+            sl4_yaw.cos() * sl4_tilt.cos(),
+            9.0_f32, // length
+        ];
+        let sl4_color = [1.0, 0.3, 0.9, 0.5_f32]; // magenta
+        let sl4_inner = [sl4_inner_ang, 0.0, 0.0, 0.0];
+
         // Upload
         let uniforms = Uniforms {
             inv_vp: vp.inverse().to_cols_array_2d(),
@@ -780,6 +920,10 @@ impl State {
             sl3_apex,
             sl3_axis,
             sl3_color,
+            sl4_apex,
+            sl4_axis,
+            sl4_color,
+            sl4_inner,
         };
         self.queue
             .write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&uniforms));
@@ -915,8 +1059,10 @@ impl ApplicationHandler for App {
                         if let Some((lx, ly)) = s.last_mouse {
                             let dx = (position.x - lx) as f32;
                             let dy = (position.y - ly) as f32;
-                            s.yaw -= dx * 0.005;
-                            s.pitch = (s.pitch + dy * 0.005).clamp(-1.4, 1.4);
+                            // FPS convention: drag right → look right (yaw
+                            // increases), drag up → look up (pitch increases).
+                            s.yaw += dx * 0.005;
+                            s.pitch = (s.pitch - dy * 0.005).clamp(-1.4, 1.4);
                         }
                         s.last_mouse = Some((position.x, position.y));
                     } else {
