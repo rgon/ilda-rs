@@ -132,6 +132,31 @@ fn cone_params(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>,
     return vec2(radial, phase * path * falloff);
 }
 
+// Full-screen bloom contribution from a cone. When the cone's axis is aimed
+// within its own half-angle of the camera (the camera is "in the beam"),
+// every pixel gets brightened by the cone's color — like the lens flare /
+// halo you see when a stage spotlight points right at you.
+//
+// Two factors:
+//   alignment: smoothstep(cos(half_ang), 1.0, cos_aim) where cos_aim is
+//              how directly the axis points at the camera. 0 at the edge of
+//              the emission cone, 1 when perfectly along the axis. Wide
+//              cones (low cos(half_ang)) start blooming at wider angles;
+//              narrow cones require near-direct alignment.
+//   distance:  1 / (1 + d²·k). Falls off with the apex-to-camera distance,
+//              so a close, aimed cone produces an intense bloom and a
+//              distant one produces a subtle one.
+fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) -> f32 {
+    let to_cam = ro - apex;
+    let dist = length(to_cam);
+    let dir = to_cam / max(dist, 1e-4);
+    let cos_aim = dot(axis, dir);
+    let cos_thresh = cos(half_ang);
+    let alignment = smoothstep(cos_thresh, 1.0, cos_aim);
+    let dist_atten = 1.0 / (1.0 + dist * dist * 0.05);
+    return alignment * dist_atten;
+}
+
 @fragment fn fs(in: V) -> @location(0) vec4<f32> {
     let ndc = vec4(in.uv * 2.0 - 1.0, 1.0, 1.0);
     let w = u.inv_vp * ndc;
@@ -236,6 +261,16 @@ fn cone_params(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>,
     let p3 = cone_params(ro, rd, u.sl3_apex.xyz, u.sl3_axis.xyz, u.sl3_apex.w, u.sl3_axis.w);
     let d3 = exp(-p3.x * p3.x * 1.5);
     c += u.sl3_color.rgb * u.sl3_color.a * d3 * p3.y * fog;
+
+    // Full-screen bloom — when a cone is aimed at the camera, the entire
+    // image picks up its color. Scaled per cone by an arbitrary factor so
+    // the bloom intensity is comparable to the in-cone glow.
+    let bloom1 = cone_bloom(ro, u.sl_apex.xyz, u.sl_axis.xyz, u.sl_apex.w);
+    c += u.sl_color.rgb * u.sl_color.a * bloom1 * 2.5;
+    let bloom2 = cone_bloom(ro, u.sl2_apex.xyz, u.sl2_axis.xyz, u.sl2_apex.w);
+    c += u.sl2_color.rgb * u.sl2_color.a * bloom2 * 2.5;
+    let bloom3 = cone_bloom(ro, u.sl3_apex.xyz, u.sl3_axis.xyz, u.sl3_apex.w);
+    c += u.sl3_color.rgb * u.sl3_color.a * bloom3 * 2.5;
 
     // Reinhard tone mapping + gamma
     c = max(c, vec3(0.0));
