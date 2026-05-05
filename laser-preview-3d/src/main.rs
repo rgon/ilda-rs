@@ -21,6 +21,10 @@ const MAX_DISPLAY_BEAMS: usize = 192; // shader loop limit — keep low for inte
 const WALL_Z: f32 = 2.5;
 const SOURCE: [f32; 3] = [0.0, -1.2, -1.0];
 const DISPLAY_BUF: usize = 4096;
+// Offscreen HDR render target. 16-bit float per channel = ~64K dynamic
+// range, plenty for our additive scene. Tone-mapping happens in a
+// post-process pass that reads from this texture.
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -272,10 +276,71 @@ fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) ->
     let bloom3 = cone_bloom(ro, u.sl3_apex.xyz, u.sl3_axis.xyz, u.sl3_apex.w);
     c += u.sl3_color.rgb * u.sl3_color.a * bloom3 * 2.5;
 
-    // Reinhard tone mapping + gamma
+    // Output linear HDR (no tone-mapping or gamma here — that happens in
+    // the post-process tonemap pass that reads this Rgba16Float target).
+    return vec4(max(c, vec3(0.0)), 1.0);
+}
+"#;
+
+// Post-process tone-mapping shader. Samples the HDR Rgba16Float texture
+// produced by the main scene shader, applies Reinhard tone-mapping and
+// gamma correction, and writes the result to the LDR surface. Doing this
+// in a separate pass means the scene shader can output unbounded HDR
+// radiance and the tone-mapping logic is decoupled from the scene math.
+const TONEMAP_SHADER: &str = r#"
+// Partial mirror of the scene Uniforms struct — we only need time, which
+// lives in cam.w. WGSL requires the layout to match up to the field we
+// read, so inv_vp is declared even though we don't use it.
+struct U {
+    inv_vp: mat4x4<f32>,
+    cam: vec4<f32>,
+}
+
+@group(0) @binding(0) var hdr_tex: texture_2d<f32>;
+@group(0) @binding(1) var hdr_samp: sampler;
+@group(0) @binding(2) var<uniform> u: U;
+
+struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> }
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    var o: V;
+    o.p = vec4(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = vec2(x, y);
+    return o;
+}
+
+// Cheap pseudo-hash for film-grain noise.
+fn hash21(p: vec2<f32>) -> f32 {
+    var q = fract(vec3(p.xyx) * 0.1031);
+    q = q + dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+@fragment fn fs(in: V) -> @location(0) vec4<f32> {
+    // Slight 5-tap blur on linear HDR values (before tone-mapping).
+    let dims = vec2<f32>(textureDimensions(hdr_tex));
+    let t = 1.0 / dims;
+    let c0 = textureSample(hdr_tex, hdr_samp, in.uv).rgb;
+    let cn = textureSample(hdr_tex, hdr_samp, in.uv + vec2(0.0,  t.y)).rgb;
+    let cs = textureSample(hdr_tex, hdr_samp, in.uv - vec2(0.0,  t.y)).rgb;
+    let ce = textureSample(hdr_tex, hdr_samp, in.uv + vec2( t.x, 0.0)).rgb;
+    let cw = textureSample(hdr_tex, hdr_samp, in.uv - vec2( t.x, 0.0)).rgb;
+    var c = c0 * 0.6 + (cn + cs + ce + cw) * 0.1;
+
     c = max(c, vec3(0.0));
-    c = c / (c + 1.0);
-    c = pow(c, vec3(1.0 / 2.2));
+    c = c / (c + 1.0);           // Reinhard
+    c = pow(c, vec3(1.0 / 2.2));  // gamma
+
+    // Film-grain temporal noise. Per-pixel hash seeded by the pixel's
+    // screen position plus time, so the pattern is achromatic, fine, and
+    // changes every frame. Applied AFTER tone-map/gamma — this is display-
+    // space noise simulating sensor/film grain, not scene-space variance.
+    // Magnitude small enough to be a texture, not a wash.
+    let time = u.cam.w;
+    let n = hash21(in.p.xy + vec2(time * 137.137, time * 71.71)) - 0.5;
+    c = c + vec3(n) * 0.03;
 
     return vec4(c, 1.0);
 }
@@ -284,6 +349,51 @@ fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) ->
 // ---------------------------------------------------------------------------
 // Render state
 // ---------------------------------------------------------------------------
+
+fn create_hdr_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hdr"),
+        size: wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    tex.create_view(&Default::default())
+}
+
+fn create_tonemap_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    hdr_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    ubuf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("tonemap-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(hdr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: ubuf.as_entire_binding(),
+            },
+        ],
+    })
+}
 
 struct State {
     window: Arc<Window>,
@@ -295,6 +405,12 @@ struct State {
     ubuf: wgpu::Buffer,
     bbuf: wgpu::Buffer,
     bg: wgpu::BindGroup,
+    // HDR offscreen target + tone-map pass
+    hdr_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    tonemap_pipeline: wgpu::RenderPipeline,
+    tonemap_bgl: wgpu::BindGroupLayout,
+    tonemap_bg: wgpu::BindGroup,
     t0: Instant,
     frame_count: u32,
     fps_time: Instant,
@@ -399,7 +515,7 @@ impl State {
         });
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: None,
+            label: Some("scene-pipeline"),
             layout: Some(&pl),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -410,6 +526,71 @@ impl State {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs"),
+                // Scene renders into the HDR offscreen target, NOT the surface.
+                targets: &[Some(HDR_FORMAT.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // ---- Tone-map post-process pipeline ----
+        let tonemap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tonemap-shader"),
+            source: wgpu::ShaderSource::Wgsl(TONEMAP_SHADER.into()),
+        });
+        let tonemap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tonemap-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let tonemap_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tonemap-pl"),
+            bind_group_layouts: &[&tonemap_bgl],
+            push_constant_ranges: &[],
+        });
+        let tonemap_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tonemap-pipeline"),
+            layout: Some(&tonemap_pl),
+            vertex: wgpu::VertexState {
+                module: &tonemap_shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &tonemap_shader,
+                entry_point: Some("fs"),
+                // Final output goes to the surface with its native format.
                 targets: &[Some(format.into())],
                 compilation_options: Default::default(),
             }),
@@ -447,6 +628,15 @@ impl State {
             ],
         });
 
+        let hdr_view = create_hdr_view(&device, config.width, config.height);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hdr-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let tonemap_bg = create_tonemap_bg(&device, &tonemap_bgl, &hdr_view, &sampler, &ubuf);
+
         Self {
             window: win,
             device,
@@ -457,6 +647,11 @@ impl State {
             ubuf,
             bbuf,
             bg,
+            hdr_view,
+            sampler,
+            tonemap_pipeline,
+            tonemap_bgl,
+            tonemap_bg,
             t0: Instant::now(),
             frame_count: 0,
             fps_time: Instant::now(),
@@ -473,6 +668,16 @@ impl State {
             self.config.width = width;
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
+            // HDR target must match new dimensions; the bind group must
+            // also be recreated since the texture view changes.
+            self.hdr_view = create_hdr_view(&self.device, width, height);
+            self.tonemap_bg = create_tonemap_bg(
+                &self.device,
+                &self.tonemap_bgl,
+                &self.hdr_view,
+                &self.sampler,
+                &self.ubuf,
+            );
         }
     }
 
@@ -597,10 +802,13 @@ impl State {
         };
         let view = frame.texture.create_view(&Default::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
+
+        // Pass 1: scene → HDR offscreen target (linear, unbounded radiance).
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &self.hdr_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -613,6 +821,26 @@ impl State {
             pass.set_bind_group(0, &self.bg, &[]);
             pass.draw(0..3, 0..1);
         }
+
+        // Pass 2: HDR → surface, applying Reinhard tone-map + gamma.
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tonemap-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.tonemap_pipeline);
+            pass.set_bind_group(0, &self.tonemap_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
         self.queue.submit([enc.finish()]);
         self.window.pre_present_notify();
         frame.present();
