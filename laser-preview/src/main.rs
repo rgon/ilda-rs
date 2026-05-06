@@ -14,6 +14,7 @@ const HEIGHT: usize = 800;
 const DISPLAY_BUFFER_SIZE: usize = 8192;
 /// Fade factor per frame (0.0 = instant clear, 1.0 = never fades). Simulates phosphor persistence.
 const FADE: f32 = 0.88;
+const FADE_OFF: f32 = 0.0;
 
 // Velocity / dwell-time compensation. Scan rate is constant (one ILDA
 // point per dt), so segment length in pixels is proportional to galvo
@@ -56,6 +57,9 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok());
 
+    let fade_enabled = args.iter().any(|a| a == "--fade");
+    let fade_factor = if fade_enabled { FADE } else { FADE_OFF };
+
     let mut galvo: Option<GalvoScanner> = galvo_preset.map(|preset| {
         let mut params = match preset {
             "budget" => laser_galvo_sim::preset_budget(),
@@ -92,6 +96,7 @@ fn main() {
     } else {
         println!("  galvo simulation: off (enable with --galvo <budget|standard|fast> [--angle <deg>])");
     }
+    println!("  phosphor fade: {} (toggle with --fade)", if fade_enabled { "on" } else { "off" });
 
     let points = Arc::new(Mutex::new(Vec::<LaserPoint>::with_capacity(DISPLAY_BUFFER_SIZE)));
     let points_rx = Arc::clone(&points);
@@ -173,14 +178,18 @@ fn main() {
     let mut prev_for_velocity: Option<(i16, i16)> = None;
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
-        // Fade existing pixels (phosphor decay).
-        for pixel in framebuf.iter_mut() {
-            if *pixel != 0 {
-                let r = ((*pixel >> 16) & 0xFF) as f32 * FADE;
-                let g = ((*pixel >> 8) & 0xFF) as f32 * FADE;
-                let b = (*pixel & 0xFF) as f32 * FADE;
-                *pixel = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+        // Fade existing pixels (phosphor decay) or clear.
+        if fade_factor > 0.0 {
+            for pixel in framebuf.iter_mut() {
+                if *pixel != 0 {
+                    let r = ((*pixel >> 16) & 0xFF) as f32 * fade_factor;
+                    let g = ((*pixel >> 8) & 0xFF) as f32 * fade_factor;
+                    let b = (*pixel & 0xFF) as f32 * fade_factor;
+                    *pixel = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                }
             }
+        } else {
+            framebuf.fill(0);
         }
 
         // Draw new points.
@@ -218,8 +227,8 @@ fn main() {
             for sp in &sim_pts {
                 let comp = match prev {
                     Some((px, py)) => {
-                        let dx = laser_to_px(sp.x, WIDTH) as f32 - laser_to_px(px, WIDTH) as f32;
-                        let dy = laser_to_px(sp.y, HEIGHT) as f32 - laser_to_px(py, HEIGHT) as f32;
+                        let dx = laser_x_to_px(sp.x) as f32 - laser_x_to_px(px) as f32;
+                        let dy = laser_y_to_px(sp.y) as f32 - laser_y_to_px(py) as f32;
                         let seg = (dx * dx + dy * dy).sqrt();
                         (VEL_REF_LEN / seg.max(1e-3)).clamp(VEL_MIN_COMP, VEL_MAX_COMP)
                     }
@@ -262,19 +271,29 @@ fn point_color(p: &LaserPoint) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-/// Map laser coordinate (-32768..32767) to pixel coordinate (0..dimension-1).
-fn laser_to_px(val: i16, dimension: usize) -> usize {
+/// Map ILDA X coordinate to pixel column. −32768 → left, +32767 → right.
+fn laser_x_to_px(val: i16) -> usize {
     let normalized = (val as f32 + 32768.0) / 65535.0;
-    let px = (normalized * (dimension - 1) as f32) as isize;
-    px.clamp(0, (dimension - 1) as isize) as usize
+    let px = (normalized * (WIDTH - 1) as f32) as isize;
+    px.clamp(0, (WIDTH - 1) as isize) as usize
+}
+
+/// Map ILDA Y coordinate to pixel row. +32767 → top (row 0),
+/// −32768 → bottom (row HEIGHT-1). ILDA's +Y-up is flipped to
+/// screen's +Y-down.
+fn laser_y_to_px(val: i16) -> usize {
+    let flipped = -(val as i32) as i16;
+    let normalized = (flipped as f32 + 32768.0) / 65535.0;
+    let px = (normalized * (HEIGHT - 1) as f32) as isize;
+    px.clamp(0, (HEIGHT - 1) as isize) as usize
 }
 
 /// Bresenham line drawing between two ILDA-coordinate endpoints.
 fn draw_line_xy(buf: &mut [u32], ax: i16, ay: i16, bx: i16, by: i16, color: u32) {
-    let x0 = laser_to_px(ax, WIDTH) as isize;
-    let y0 = laser_to_px(ay, HEIGHT) as isize;
-    let x1 = laser_to_px(bx, WIDTH) as isize;
-    let y1 = laser_to_px(by, HEIGHT) as isize;
+    let x0 = laser_x_to_px(ax) as isize;
+    let y0 = laser_y_to_px(ay) as isize;
+    let x1 = laser_x_to_px(bx) as isize;
+    let y1 = laser_y_to_px(by) as isize;
 
     let dx = (x1 - x0).abs();
     let dy = -(y1 - y0).abs();
@@ -307,8 +326,8 @@ fn draw_line_xy(buf: &mut [u32], ax: i16, ay: i16, bx: i16, by: i16, color: u32)
 /// Stamp a filled disk at an ILDA-coordinate position, additively.
 /// Falloff is quadratic toward the edge (1 - r²/R²).
 fn stamp_disk_xy(buf: &mut [u32], px: i16, py: i16, radius: i32, color: u32) {
-    let cx = laser_to_px(px, WIDTH) as i32;
-    let cy = laser_to_px(py, HEIGHT) as i32;
+    let cx = laser_x_to_px(px) as i32;
+    let cy = laser_y_to_px(py) as i32;
     let r2 = (radius * radius) as f32;
     for dy in -radius..=radius {
         for dx in -radius..=radius {
