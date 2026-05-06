@@ -35,6 +35,27 @@ struct Cli {
     /// `circle` (default), `slowfast`. `--test-pattern` alone uses `circle`.
     #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "circle")]
     test_pattern: Option<String>,
+
+    /// Optimize frames before streaming: insert anchor points at corners,
+    /// resample long/short segments, reorder disjoint paths to minimize
+    /// blanked travel. Operates per-frame.
+    #[arg(long)]
+    optimize: bool,
+
+    /// Anchor point multiplier for corner dwell insertion (with --optimize).
+    /// Higher = more dwell points at sharp corners. Default: 10.
+    #[arg(long, default_value_t = 10.0)]
+    anchor_scale: f32,
+
+    /// Max segment length in ILDA units (with --optimize). Segments longer
+    /// than this are subdivided. Default: 800.
+    #[arg(long, default_value_t = 800.0)]
+    max_seg: f32,
+
+    /// Min segment length in ILDA units (with --optimize). Segments shorter
+    /// than this are decimated (unless they are anchor dwells). Default: 80.
+    #[arg(long, default_value_t = 80.0)]
+    min_seg: f32,
 }
 
 fn main() {
@@ -75,6 +96,33 @@ fn main() {
         eprintln!("no frames found");
         return;
     }
+
+    // Optimize frames if requested.
+    let frames = if cli.optimize {
+        let cfg = laser_optimizer::OptimizeConfig {
+            anchor_scale: cli.anchor_scale,
+            max_seg_len: cli.max_seg,
+            min_seg_len: cli.min_seg,
+            ..Default::default()
+        };
+        println!("optimizing {} frame(s)...", frames.len());
+        frames
+            .iter()
+            .map(|f| {
+                let res = laser_optimizer::optimize_frame(f, &cfg);
+                eprintln!(
+                    "  optimize: {} pts → {} pts ({} paths, {:.0}% of original)",
+                    res.original_count,
+                    res.points.len(),
+                    res.path_count,
+                    res.points.len() as f32 / res.original_count.max(1) as f32 * 100.0
+                );
+                res.points
+            })
+            .collect()
+    } else {
+        frames
+    };
 
     // Resolve target.
     let target = if let Some(addr_str) = &cli.target {

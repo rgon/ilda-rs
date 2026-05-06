@@ -1,0 +1,12 @@
+[package]
+name = "laser-optimizer"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["std"]
+std = ["laser-protocol/std"]
+
+[dependencies]
+laser-protocol = { path = "../laser-protocol" }
+libm = "0.2"

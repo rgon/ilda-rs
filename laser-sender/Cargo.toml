@@ -5,5 +5,6 @@ edition = "2021"
 
 [dependencies]
 laser-protocol = { path = "../laser-protocol", features = ["std"] }
+laser-optimizer = { path = "../laser-optimizer" }
 clap = { version = "4", features = ["derive"] }
 mdns-sd = "0.11"

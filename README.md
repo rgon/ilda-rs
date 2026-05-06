@@ -7,7 +7,8 @@ A networked laser projector control system in Rust. Streams ILDA laser content o
 | Crate | Target | Purpose |
 |-------|--------|---------|
 | `laser-protocol` | `no_std` | Wire format, point types, ring buffer |
-| `laser-sender` | std | CLI: parse `.ild` files and stream over UDP |
+| `laser-optimizer` | `no_std` + `alloc` | Scan-path optimizer: corner anchors, resampling, blank-transit TSP |
+| `laser-sender` | std | CLI: parse `.ild` files, optimize, stream over UDP |
 | `laser-preview` | std | 2D desktop receiver/simulator |
 | `laser-preview-3d` | std | 3D volumetric preview (wgpu) |
 | `laser-hw` | `no_std` | DAC + PWM hardware driver traits |
