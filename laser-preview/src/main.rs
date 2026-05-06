@@ -24,7 +24,7 @@ const FADE_OFF: f32 = 0.0;
 // at the next lit point.
 const VEL_REF_LEN: f32 = 10.0;
 const VEL_MIN_COMP: f32 = 0.1;
-const VEL_MAX_COMP: f32 = 20.0;
+const VEL_MAX_COMP: f32 = 3.0;
 
 /// A point after galvo simulation: carries the *simulated* position
 /// (where the mirror actually is) together with the original point's
@@ -230,7 +230,7 @@ fn main() {
                         let dx = laser_x_to_px(sp.x) as f32 - laser_x_to_px(px) as f32;
                         let dy = laser_y_to_px(sp.y) as f32 - laser_y_to_px(py) as f32;
                         let seg = (dx * dx + dy * dy).sqrt();
-                        (VEL_REF_LEN / seg.max(1e-3)).clamp(VEL_MIN_COMP, VEL_MAX_COMP)
+                        (VEL_REF_LEN / seg.max(1e-3)).sqrt().clamp(VEL_MIN_COMP, VEL_MAX_COMP)
                     }
                     None => 1.0,
                 };
@@ -247,12 +247,10 @@ fn main() {
                 }
                 let comp = (v_comp[i] + v_comp[i + 1]) * 0.5;
                 let color = scale_color(point_color(&b.color), comp);
-                draw_line_xy(&mut framebuf, a.x, a.y, b.x, b.y, color);
-
-                let halo_r = ((comp - 1.0).max(0.0).sqrt() * 0.9) as i32;
-                if halo_r > 0 {
-                    stamp_disk_xy(&mut framebuf, b.x, b.y, halo_r, color);
-                }
+                // Line width grows with brightness: 1 px at comp=1,
+                // up to ~4 px half-width at comp=MAX_COMP.
+                let half_w = ((comp - 0.5).max(0.0) * 1.5) as i32;
+                draw_line_thick(&mut framebuf, a.x, a.y, b.x, b.y, color, half_w);
             }
         }
 
@@ -288,13 +286,36 @@ fn laser_y_to_px(val: i16) -> usize {
     px.clamp(0, (HEIGHT - 1) as isize) as usize
 }
 
-/// Bresenham line drawing between two ILDA-coordinate endpoints.
-fn draw_line_xy(buf: &mut [u32], ax: i16, ay: i16, bx: i16, by: i16, color: u32) {
+/// Draw a line with bloom: core at full brightness, parallel offsets
+/// with quadratic falloff. `half_w` = 0 draws a 1-px line.
+fn draw_line_thick(buf: &mut [u32], ax: i16, ay: i16, bx: i16, by: i16, color: u32, half_w: i32) {
     let x0 = laser_x_to_px(ax) as isize;
     let y0 = laser_y_to_px(ay) as isize;
     let x1 = laser_x_to_px(bx) as isize;
     let y1 = laser_y_to_px(by) as isize;
 
+    let ldx = (x1 - x0) as f32;
+    let ldy = (y1 - y0) as f32;
+    let len = (ldx * ldx + ldy * ldy).sqrt().max(1.0);
+    let nx = -ldy / len;
+    let ny = ldx / len;
+
+    for off in -half_w..=half_w {
+        let falloff = if half_w > 0 {
+            let t = off as f32 / half_w as f32;
+            1.0 - t * t
+        } else {
+            1.0
+        };
+        let c = scale_color(color, falloff);
+        let ox = (nx * off as f32).round() as isize;
+        let oy = (ny * off as f32).round() as isize;
+        draw_line_px(buf, x0 + ox, y0 + oy, x1 + ox, y1 + oy, c);
+    }
+}
+
+/// Bresenham line drawing in pixel coordinates.
+fn draw_line_px(buf: &mut [u32], x0: isize, y0: isize, x1: isize, y1: isize, color: u32) {
     let dx = (x1 - x0).abs();
     let dy = -(y1 - y0).abs();
     let sx: isize = if x0 < x1 { 1 } else { -1 };
@@ -319,31 +340,6 @@ fn draw_line_xy(buf: &mut [u32], ax: i16, ay: i16, bx: i16, by: i16, color: u32)
         if e2 <= dx {
             err += dx;
             y += sy;
-        }
-    }
-}
-
-/// Stamp a filled disk at an ILDA-coordinate position, additively.
-/// Falloff is quadratic toward the edge (1 - r²/R²).
-fn stamp_disk_xy(buf: &mut [u32], px: i16, py: i16, radius: i32, color: u32) {
-    let cx = laser_x_to_px(px) as i32;
-    let cy = laser_y_to_px(py) as i32;
-    let r2 = (radius * radius) as f32;
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
-            let d2 = (dx * dx + dy * dy) as f32;
-            if d2 > r2 {
-                continue;
-            }
-            let x = cx + dx;
-            let y = cy + dy;
-            if x < 0 || x >= WIDTH as i32 || y < 0 || y >= HEIGHT as i32 {
-                continue;
-            }
-            let falloff = 1.0 - d2 / r2.max(1.0);
-            let scaled = scale_color(color, falloff);
-            let idx = y as usize * WIDTH + x as usize;
-            buf[idx] = add_color(buf[idx], scaled);
         }
     }
 }
