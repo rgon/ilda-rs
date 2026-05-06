@@ -42,7 +42,7 @@ const LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 struct Uniforms {
     inv_vp: [[f32; 4]; 4],
     cam_pos: [f32; 4],  // .w = time
-    source: [f32; 4],   // .w = beam_count
+    source: [f32; 4],   // .w = turbulence strength
     params: [f32; 4],   // .x = fog_density, .z = wall_z
     sl_apex: [f32; 4],   // searchlight 1 (diffuse): apex xyz, .w = half-angle
     sl_axis: [f32; 4],   // searchlight 1: unit axis xyz, .w = length
@@ -151,6 +151,39 @@ fn hash3(p: vec3<f32>) -> f32 {
     var q = fract(p * 0.1031);
     q += dot(q, q.yzx + 33.33);
     return fract((q.x + q.y) * q.z);
+}
+
+fn hash31s(p: vec3<f32>) -> f32 {
+    var q = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn noise3s(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let w = f * f * (3.0 - 2.0 * f);
+    let x0 = mix(mix(hash31s(i), hash31s(i + vec3(1.0, 0.0, 0.0)), w.x),
+                 mix(hash31s(i + vec3(0.0, 1.0, 0.0)), hash31s(i + vec3(1.0, 1.0, 0.0)), w.x), w.y);
+    let x1 = mix(mix(hash31s(i + vec3(0.0, 0.0, 1.0)), hash31s(i + vec3(1.0, 0.0, 1.0)), w.x),
+                 mix(hash31s(i + vec3(0.0, 1.0, 1.0)), hash31s(i + vec3(1.0, 1.0, 1.0)), w.x), w.y);
+    return mix(x0, x1, w.z);
+}
+
+fn cone_sample_pos(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, len: f32) -> vec3<f32> {
+    let tip = apex + axis * len;
+    let r = seg_dsq(ro, rd, apex, tip);
+    return ro + rd * r.y;
+}
+
+fn fog_turb(world_pos: vec3<f32>, time: f32, turb_str: f32) -> f32 {
+    let drift = vec3(time * 0.03, time * 0.05, time * -0.02);
+    let n1 = noise3s(world_pos * 4.0 + drift);
+    let n2 = noise3s(world_pos * 9.0 - drift * 2.0 + vec3(7.3, 3.1, 11.7));
+    let n = n1 * 0.6 + n2 * 0.4;
+    let sharp = smoothstep(0.2, 0.6, n);
+    let density = sharp * sharp * sharp;
+    return mix(1.0, density, turb_str);
 }
 
 // Searchlight cone parameters: returns (radial, phase*path*falloff).
@@ -287,60 +320,30 @@ fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) ->
     let rd = normalize(w.xyz / w.w - ro);
     let fog = u.par.x;
     let time = u.cam.w;
+    let turb_str = u.src.w;
 
     // Dark background
     var c = vec3(0.003, 0.003, 0.010);
 
-    // Laser beams are no longer iterated per-pixel — they're rasterized as
-    // additive triangles by a separate pipeline (see LASER_SHADER) drawn
-    // into the same HDR target after this fullscreen pass completes.
-
-    // Searchlight cones — wide, panning beams treated as fat segments
-    // along their axis. Same closed-form primitive as the laser beams,
-    // but the "radius" grows linearly with s instead of via the spread
-    // factor. cone_params() returns (radial, phase*path); each call site
-    // applies its own edge falloff to `radial`.
-    //
-    // The max(radius_at_s, 1e-3) inside cone_params guards against the
-    // apex singularity where s → 0 and the cone collapses to a point.
-    // This is a closed-form approximation, not true volumetric integration.
-
-    // Searchlight 1: diffuse Gaussian falloff — soft, smoky cone with a
-    // bright axis fading smoothly to invisible. exp(-r² * 4) means roughly
-    // 60% brightness at the cone surface, no hard cutoff.
+    // Searchlight 1: diffuse Gaussian falloff.
     let p1 = cone_params(ro, rd, u.sl_apex.xyz, u.sl_axis.xyz, u.sl_apex.w, u.sl_axis.w);
     let d1 = exp(-p1.x * p1.x * 4.0);
-    c += u.sl_color.rgb * u.sl_color.a * d1 * p1.y * fog;
+    let sp1 = cone_sample_pos(ro, rd, u.sl_apex.xyz, u.sl_axis.xyz, u.sl_axis.w);
+    c += u.sl_color.rgb * u.sl_color.a * d1 * p1.y * fog * fog_turb(sp1, time, turb_str);
 
-    // Searchlight 2: smoothstep falloff — hard-edged "spotlight" beam.
-    // Density is ~1.0 across the cone interior and falls to 0 over the
-    // outer 15% of the radius, giving a visible cone wall instead of a
-    // diffuse haze.
+    // Searchlight 2: smoothstep falloff — hard-edged spotlight.
     let p2 = cone_params(ro, rd, u.sl2_apex.xyz, u.sl2_axis.xyz, u.sl2_apex.w, u.sl2_axis.w);
     let d2 = smoothstep(1.0, 0.85, p2.x);
-    c += u.sl2_color.rgb * u.sl2_color.a * d2 * p2.y * fog;
+    let sp2 = cone_sample_pos(ro, rd, u.sl2_apex.xyz, u.sl2_axis.xyz, u.sl2_axis.w);
+    c += u.sl2_color.rgb * u.sl2_color.a * d2 * p2.y * fog * fog_turb(sp2, time, turb_str);
 
-    // Searchlight 3: wide blue, axis pinned to the horizontal plane (no
-    // vertical tilt) — sweeps left↔right at eye level. Very soft Gaussian
-    // (exp(-r² * 1.5)) so the cone edges fade gradually over a wide volume.
+    // Searchlight 3: wide blue, horizontal sweep.
     let p3 = cone_params(ro, rd, u.sl3_apex.xyz, u.sl3_axis.xyz, u.sl3_apex.w, u.sl3_axis.w);
     let d3 = exp(-p3.x * p3.x * 1.5);
-    c += u.sl3_color.rgb * u.sl3_color.a * d3 * p3.y * fog;
+    let sp3 = cone_sample_pos(ro, rd, u.sl3_apex.xyz, u.sl3_axis.xyz, u.sl3_axis.w);
+    c += u.sl3_color.rgb * u.sl3_color.a * d3 * p3.y * fog * fog_turb(sp3, time, turb_str);
 
-    // Searchlight 4: donut. Bright between two concentric cones, dark in
-    // the inner one. The closest-point-on-axis approximation used for the
-    // filled cones doesn't work here: a side-view ray passing THROUGH the
-    // donut has its nearest point on the axis (in the hole), so a radial
-    // test classifies it dark even though the ray actually traverses the
-    // bright annular volume on entry and exit. Result: only "grazing"
-    // rays (nearest point on a cone wall) light up — the V-outline artifact.
-    //
-    // Proper fix: compute the ray's actual path length through the bright
-    // volume = path_in_outer_cone − path_in_inner_cone. cone_path_len does
-    // a closed-form ray↔cone intersection. Density is proportional to that
-    // length, so a ray crossing the donut at any depth lights up; a ray
-    // straight down the axial hole stays dark; a ray entirely outside the
-    // outer cone stays dark.
+    // Searchlight 4: donut (hollow cone).
     let outer_path = cone_path_len(ro, rd, u.sl4_apex.xyz, u.sl4_axis.xyz, u.sl4_apex.w, u.sl4_axis.w);
     let inner_path = cone_path_len(ro, rd, u.sl4_apex.xyz, u.sl4_axis.xyz, u.sl4_inner.x, u.sl4_axis.w);
     let donut_path = max(0.0, outer_path - inner_path);
@@ -360,7 +363,8 @@ fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) ->
     // captures volumetric depth.
     let cos4 = abs(dot(rd, u.sl4_axis.xyz));
     let phase4 = 0.6 + 0.4 * cos4 * cos4;
-    c += u.sl4_color.rgb * u.sl4_color.a * d4 * phase4 * fog;
+    let sp4 = cone_sample_pos(ro, rd, u.sl4_apex.xyz, u.sl4_axis.xyz, u.sl4_axis.w);
+    c += u.sl4_color.rgb * u.sl4_color.a * d4 * phase4 * fog * fog_turb(sp4, time, turb_str);
 
     // Full-screen bloom — when a cone is aimed at the camera, the entire
     // image picks up its color. Scaled per cone by an arbitrary factor so
@@ -403,8 +407,23 @@ struct Uniforms {
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
-// par.y is reused here as Beer-Lambert σ for the laser planes.
-// (par.x is fog; par.z is wall_z; par.w was unused.)
+// Cheap 3D noise for turbulent fog. Single octave, 8 hash lookups total.
+fn hash31(p: vec3<f32>) -> f32 {
+    var q = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn noise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let w = f * f * (3.0 - 2.0 * f);
+    let x0 = mix(mix(hash31(i), hash31(i + vec3(1.0, 0.0, 0.0)), w.x),
+                 mix(hash31(i + vec3(0.0, 1.0, 0.0)), hash31(i + vec3(1.0, 1.0, 0.0)), w.x), w.y);
+    let x1 = mix(mix(hash31(i + vec3(0.0, 0.0, 1.0)), hash31(i + vec3(1.0, 0.0, 1.0)), w.x),
+                 mix(hash31(i + vec3(0.0, 1.0, 1.0)), hash31(i + vec3(1.0, 1.0, 1.0)), w.x), w.y);
+    return mix(x0, x1, w.z);
+}
 
 struct VIn {
     @location(0) pos: vec3<f32>,
@@ -469,14 +488,29 @@ struct VOut {
     // (4) Laser source STRENGTH (par.w) — global brightness scale.
     let strength = u.par.w;
 
-    // (5) Velocity compensation. Interpolated across the triangle from
-    //     per-point factors REF_LEN/|ΔP| (clamped on the CPU side). Slow
-    //     scan (short segment between successive ILDA points) → high
-    //     vel_comp → bright; fast scan → low → dim. Encodes the dwell-
-    //     time/area relationship that pure rasterization misses.
+    // (5) Velocity compensation.
     let vcomp = in.vel_comp;
 
-    return vec4(in.col * beer * edge * phase * strength * vcomp, 1.0);
+    // (6) Turbulent fog — puffs of scattering medium along the beam.
+    //     Real laser beams are only visible because particles in the air
+    //     scatter photons toward the viewer. More particles (fog puffs) =
+    //     brighter beam in that region; clear air = dimmer. The noise
+    //     modulates the scattering density: puffs boost brightness above
+    //     baseline, clear patches attenuate it.
+    let turb_str = u.src.w;
+    let time = u.cam.w;
+    let drift = vec3(time * 0.03, time * 0.05, time * -0.02);
+    let n1 = noise3(in.world_pos * 4.0 + drift);
+    let n2 = noise3(in.world_pos * 9.0 - drift * 2.0 + vec3(7.3, 3.1, 11.7));
+    let n = n1 * 0.6 + n2 * 0.4;
+    // Sharpen into distinct puffs: below threshold → near-zero (clear air),
+    // above → bright scattering. pow(x, 3) crushes the low end so clear
+    // regions are truly dark even after HDR tonemapping.
+    let sharp = smoothstep(0.2, 0.6, n);
+    let density = sharp * sharp * sharp;
+    let turb = mix(1.0, density, turb_str);
+
+    return vec4(in.col * beer * edge * phase * strength * vcomp * turb, 1.0);
 }
 "#;
 
@@ -782,6 +816,7 @@ struct State {
     fxaa_bgl: wgpu::BindGroupLayout,
     fxaa_bg: wgpu::BindGroup,
     fxaa_enabled: bool,
+    fog_strength: f32,
     t0: Instant,
     frame_count: u32,
     fps_time: Instant,
@@ -794,7 +829,7 @@ struct State {
 }
 
 impl State {
-    fn new(win: Arc<Window>, pts: Arc<Mutex<Vec<LaserPoint>>>, fxaa_enabled: bool) -> Self {
+    fn new(win: Arc<Window>, pts: Arc<Mutex<Vec<LaserPoint>>>, fxaa_enabled: bool, fog_strength: f32) -> Self {
         // Respects WGPU_BACKEND env var. Default includes GL + Vulkan.
         // GL is more stable on Intel integrated (ANV loses device on Wayland).
         // Use WGPU_BACKEND=gl to force GL if Vulkan crashes.
@@ -1156,6 +1191,7 @@ impl State {
             fxaa_bgl,
             fxaa_bg,
             fxaa_enabled,
+            fog_strength,
             t0: Instant::now(),
             frame_count: 0,
             fps_time: Instant::now(),
@@ -1446,7 +1482,7 @@ impl State {
         let uniforms = Uniforms {
             inv_vp: vp.inverse().to_cols_array_2d(),
             cam_pos: [cam.x, cam.y, cam.z, t],
-            source: [SOURCE[0], SOURCE[1], SOURCE[2], 0.0],
+            source: [SOURCE[0], SOURCE[1], SOURCE[2], self.fog_strength],
             // params: .x = fog, .y = Beer-Lambert σ for laser planes,
             // .z = wall_z (kept for shader uses),
             // .w = laser source STRENGTH (global brightness scale for the
@@ -1608,6 +1644,7 @@ struct App {
     state: Option<State>,
     points: Arc<Mutex<Vec<LaserPoint>>>,
     fxaa_enabled: bool,
+    fog_strength: f32,
 }
 
 impl ApplicationHandler for App {
@@ -1624,7 +1661,7 @@ impl ApplicationHandler for App {
             )
             .unwrap(),
         );
-        self.state = Some(State::new(w, self.points.clone(), self.fxaa_enabled));
+        self.state = Some(State::new(w, self.points.clone(), self.fxaa_enabled, self.fog_strength));
     }
 
     fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
@@ -1688,6 +1725,14 @@ fn main() {
     // strokes that FXAA can over-soften.
     let fxaa_enabled = std::env::args().any(|a| a == "--fxaa");
 
+    let args: Vec<String> = std::env::args().collect();
+    let fog_strength: f32 = args
+        .iter()
+        .position(|a| a == "--fog")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.4);
+
     let points = Arc::new(Mutex::new(Vec::<LaserPoint>::with_capacity(DISPLAY_BUF)));
 
     // UDP receiver thread
@@ -1728,6 +1773,7 @@ fn main() {
         "  FXAA: {}  (toggle with --fxaa)",
         if fxaa_enabled { "on" } else { "off" }
     );
+    println!("  fog turbulence: {fog_strength:.2}  (set with --fog <0.0-1.0>)");
     println!("  Camera orbits automatically. Close window or Ctrl+C to exit.");
 
     let el = EventLoop::new().unwrap();
@@ -1735,6 +1781,7 @@ fn main() {
         state: None,
         points,
         fxaa_enabled,
+        fog_strength,
     })
     .unwrap();
 }
