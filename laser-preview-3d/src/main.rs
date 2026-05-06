@@ -1282,24 +1282,15 @@ impl State {
                 p.b as f32 / 255.0 * inten,
             ]
         };
-        // Velocity-compensation tunables. REF_LEN is the segment length
-        // (in world units, post-endpoint_world projection) at which
-        // vel_comp = 1.0 — i.e. the "neutral" scan speed. Shorter
-        // segments brighten up to MAX_COMP; longer segments darken down
-        // to MIN_COMP. Clamping prevents division blow-up when two
-        // consecutive points coincide (seg_len → 0) and avoids losing
-        // long-throw beams entirely.
         const REF_LEN: f32 = 0.05;
         const MIN_COMP: f32 = 0.05;
-        const MAX_COMP: f32 = 30.0;
-        // Minimum world-space spread for the wall-trace segment. Without
-        // this, a stopped galvo (successive identical points) emits a
-        // degenerate triangle with zero rasterized area — the corner is
-        // mathematically infinitely bright but covers zero pixels, so
-        // it's invisible. Real laser beams have nonzero angular width;
-        // we synthesize a minimum perpendicular spread so the triangle
-        // always has pixels for vel_comp to brighten.
-        const MIN_SPREAD: f32 = 0.012;
+        const MAX_COMP: f32 = 3.0;
+        // Minimum segment length below which the triangle is skipped.
+        // At true dwell points the galvo is stationary — there is no
+        // swept surface to rasterize. The brightness at corners comes
+        // from multiple adjacent triangles overlapping additively, not
+        // from inflating a single degenerate triangle.
+        const MIN_SEG: f32 = 0.004;
 
         self.laser_verts.clear();
         {
@@ -1324,7 +1315,11 @@ impl State {
                         let dy = pos[1] - pp[1];
                         let dz = pos[2] - pp[2];
                         let seg_len = (dx * dx + dy * dy + dz * dz).sqrt();
-                        (REF_LEN / seg_len.max(1e-6)).clamp(MIN_COMP, MAX_COMP)
+                        // sqrt scaling: perceived brightness ~ 1/sqrt(v).
+                        // Linear 1/v double-counts concentration because
+                        // the rasterizer already gives small triangles
+                        // fewer pixels (= more energy per pixel).
+                        (REF_LEN / seg_len.max(1e-6)).sqrt().clamp(MIN_COMP, MAX_COMP)
                     }
                     None => 1.0,
                 };
@@ -1351,52 +1346,14 @@ impl State {
                 let comp_b = v_comp[i + 1];
                 let comp_s = (comp_a + comp_b) * 0.5;
 
-                // Force a minimum perpendicular spread so the triangle
-                // always rasterizes to nonzero area, even when the galvo
-                // is fully stopped (pa == pb).
                 let dx = pb_raw[0] - pa_raw[0];
                 let dy = pb_raw[1] - pa_raw[1];
                 let dz = pb_raw[2] - pa_raw[2];
                 let seg = (dx * dx + dy * dy + dz * dz).sqrt();
-                let (pa, pb) = if seg < MIN_SPREAD {
-                    let mid = [
-                        (pa_raw[0] + pb_raw[0]) * 0.5,
-                        (pa_raw[1] + pb_raw[1]) * 0.5,
-                        (pa_raw[2] + pb_raw[2]) * 0.5,
-                    ];
-                    let bx = mid[0] - SOURCE[0];
-                    let by = mid[1] - SOURCE[1];
-                    let bz = mid[2] - SOURCE[2];
-                    let bl = (bx * bx + by * by + bz * bz).sqrt().max(1e-6);
-                    let bnx = bx / bl;
-                    let bny = by / bl;
-                    let bnz = bz / bl;
-                    // Cross beam axis with world-up to get a perpendicular.
-                    // If the beam is near-vertical, fall back to world-X.
-                    let up = if bny.abs() < 0.9 {
-                        [0.0_f32, 1.0, 0.0]
-                    } else {
-                        [1.0, 0.0, 0.0]
-                    };
-                    let perp = [
-                        bny * up[2] - bnz * up[1],
-                        bnz * up[0] - bnx * up[2],
-                        bnx * up[1] - bny * up[0],
-                    ];
-                    let pl = (perp[0] * perp[0]
-                        + perp[1] * perp[1]
-                        + perp[2] * perp[2])
-                        .sqrt()
-                        .max(1e-6);
-                    let h = MIN_SPREAD * 0.5;
-                    let off = [perp[0] / pl * h, perp[1] / pl * h, perp[2] / pl * h];
-                    (
-                        [mid[0] - off[0], mid[1] - off[1], mid[2] - off[2]],
-                        [mid[0] + off[0], mid[1] + off[1], mid[2] + off[2]],
-                    )
-                } else {
-                    (pa_raw, pb_raw)
-                };
+                if seg < MIN_SEG {
+                    continue;
+                }
+                let (pa, pb) = (pa_raw, pb_raw);
 
                 self.laser_verts.push(LaserVertex {
                     pos: SOURCE,
