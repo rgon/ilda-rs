@@ -456,12 +456,14 @@ struct VOut {
     let dist = length(to_frag_from_src);
     let beer = exp(-sigma * dist);
 
-    // (2) Edge highlight via barycentric coordinates. Bright on the three
-    //     triangle edges (spokes from source, plus the wall-trace line),
-    //     dim in the interior — prevents the wash from accumulated
-    //     overlapping triangles.
-    let edge_min = min(min(in.bary.x, in.bary.y), in.bary.z);
-    let edge = exp(-edge_min * 25.0);
+    // (2) Radial falloff + wall-trace concentration. α (bary.x) is 0 at
+    //     the wall-trace edge (P_i→P_{i+1}) and 1 at SOURCE. We use α to
+    //     brighten the wall trace without creating spoke seams between
+    //     adjacent triangles (the old min(α,β,γ) highlighted shared spoke
+    //     edges, breaking continuous beams into visible segments).
+    //     The mix provides a floor so the beam volume stays visible:
+    //     wall edge (α=0) → 1.0, source (α=1) → 0.15.
+    let edge = mix(1.0, 0.15, in.bary.x);
 
     // (3) Mie-style scattering phase. WITHOUT this, beams that point at
     //     the camera are *darker* than perpendicular ones — the opposite
@@ -1447,7 +1449,7 @@ impl State {
             //      because at the prior baseline the spokes and wall trace
             //      saturated to white in the additive HDR accumulation,
             //      losing the green color and obscuring the pattern.
-            params: [1.0, 0.18, WALL_Z, 0.1],
+            params: [1.0, 0.18, WALL_Z, 0.8],
             sl_apex,
             sl_axis,
             sl_color,
