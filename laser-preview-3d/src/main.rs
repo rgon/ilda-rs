@@ -1439,7 +1439,7 @@ impl State {
             sl4_yaw.cos() * sl4_tilt.cos(),
             9.0_f32, // length
         ];
-        let sl4_color = [1.0, 0.3, 0.9, 0.5_f32]; // magenta
+        let sl4_color = [0.0, 0.9, 1.0, 0.5_f32]; // cyan
         let sl4_inner = [sl4_inner_ang, 0.0, 0.0, 0.0];
 
         // Upload
