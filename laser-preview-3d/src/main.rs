@@ -176,14 +176,18 @@ fn cone_sample_pos(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32
     return ro + rd * r.y;
 }
 
-fn fog_turb(world_pos: vec3<f32>, time: f32, turb_str: f32) -> f32 {
+fn fog_turb(world_pos: vec3<f32>, cam_pos: vec3<f32>, time: f32, turb_str: f32) -> f32 {
     let wind = vec3(0.8, 0.4, 0.24) * time;
     let n1 = noise3s(world_pos * 4.0 + wind);
     let n2 = noise3s(world_pos * 9.0 + wind * 0.7 + vec3(7.3, 3.1, 11.7));
     let n = n1 * 0.6 + n2 * 0.4;
     let sharp = smoothstep(0.2, 0.6, n);
     let density = sharp * sharp * sharp;
-    return mix(1.0, density, turb_str);
+    let turb = mix(1.0, density, turb_str);
+    let d_view = length(world_pos - cam_pos);
+    let sigma_view = 0.03 + turb_str * 0.1;
+    let view_atten = exp(-sigma_view * d_view);
+    return turb * view_atten;
 }
 
 // Searchlight cone parameters: returns (radial, phase*path*falloff).
@@ -329,19 +333,19 @@ fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) ->
     let p1 = cone_params(ro, rd, u.sl_apex.xyz, u.sl_axis.xyz, u.sl_apex.w, u.sl_axis.w);
     let d1 = exp(-p1.x * p1.x * 4.0);
     let sp1 = cone_sample_pos(ro, rd, u.sl_apex.xyz, u.sl_axis.xyz, u.sl_axis.w);
-    c += u.sl_color.rgb * u.sl_color.a * d1 * p1.y * fog * fog_turb(sp1, time, turb_str);
+    c += u.sl_color.rgb * u.sl_color.a * d1 * p1.y * fog * fog_turb(sp1, ro, time, turb_str);
 
     // Searchlight 2: smoothstep falloff — hard-edged spotlight.
     let p2 = cone_params(ro, rd, u.sl2_apex.xyz, u.sl2_axis.xyz, u.sl2_apex.w, u.sl2_axis.w);
     let d2 = smoothstep(1.0, 0.85, p2.x);
     let sp2 = cone_sample_pos(ro, rd, u.sl2_apex.xyz, u.sl2_axis.xyz, u.sl2_axis.w);
-    c += u.sl2_color.rgb * u.sl2_color.a * d2 * p2.y * fog * fog_turb(sp2, time, turb_str);
+    c += u.sl2_color.rgb * u.sl2_color.a * d2 * p2.y * fog * fog_turb(sp2, ro, time, turb_str);
 
     // Searchlight 3: wide blue, horizontal sweep.
     let p3 = cone_params(ro, rd, u.sl3_apex.xyz, u.sl3_axis.xyz, u.sl3_apex.w, u.sl3_axis.w);
     let d3 = exp(-p3.x * p3.x * 1.5);
     let sp3 = cone_sample_pos(ro, rd, u.sl3_apex.xyz, u.sl3_axis.xyz, u.sl3_axis.w);
-    c += u.sl3_color.rgb * u.sl3_color.a * d3 * p3.y * fog * fog_turb(sp3, time, turb_str);
+    c += u.sl3_color.rgb * u.sl3_color.a * d3 * p3.y * fog * fog_turb(sp3, ro, time, turb_str);
 
     // Searchlight 4: donut (hollow cone).
     let outer_path = cone_path_len(ro, rd, u.sl4_apex.xyz, u.sl4_axis.xyz, u.sl4_apex.w, u.sl4_axis.w);
@@ -364,7 +368,7 @@ fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) ->
     let cos4 = abs(dot(rd, u.sl4_axis.xyz));
     let phase4 = 0.6 + 0.4 * cos4 * cos4;
     let sp4 = cone_sample_pos(ro, rd, u.sl4_apex.xyz, u.sl4_axis.xyz, u.sl4_axis.w);
-    c += u.sl4_color.rgb * u.sl4_color.a * d4 * phase4 * fog * fog_turb(sp4, time, turb_str);
+    c += u.sl4_color.rgb * u.sl4_color.a * d4 * phase4 * fog * fog_turb(sp4, ro, time, turb_str);
 
     // Full-screen bloom — when a cone is aimed at the camera, the entire
     // image picks up its color. Scaled per cone by an arbitrary factor so
@@ -487,32 +491,31 @@ struct VOut {
     let cos_t2 = cos_t * cos_t;
     let phase = cos_t2 * cos_t2 * 0.9 + 0.1;
 
-    // (4) Laser source STRENGTH (par.w) — global brightness scale.
+    // (4) View-distance attenuation. Scattered light at P must travel
+    //     through the atmosphere to reach the camera. Same medium, so
+    //     σ_view is tied to fog strength with a baseline for clear air.
+    let d_view = length(in.world_pos - u.cam.xyz);
+    let sigma_view = 0.03 + u.src.w * 0.1;
+    let view_atten = exp(-sigma_view * d_view);
+
+    // (5) Laser source STRENGTH (par.w) — global brightness scale.
     let strength = u.par.w;
 
-    // (5) Velocity compensation.
+    // (6) Velocity compensation.
     let vcomp = in.vel_comp;
 
-    // (6) Turbulent fog — puffs of scattering medium along the beam.
-    //     Real laser beams are only visible because particles in the air
-    //     scatter photons toward the viewer. More particles (fog puffs) =
-    //     brighter beam in that region; clear air = dimmer. The noise
-    //     modulates the scattering density: puffs boost brightness above
-    //     baseline, clear patches attenuate it.
+    // (7) Turbulent fog.
     let turb_str = u.src.w;
     let time = u.cam.w;
     let wind = vec3(0.8, 0.4, 0.24) * time;
     let n1 = noise3(in.world_pos * 4.0 + wind);
     let n2 = noise3(in.world_pos * 9.0 + wind * 0.7 + vec3(7.3, 3.1, 11.7));
     let n = n1 * 0.6 + n2 * 0.4;
-    // Sharpen into distinct puffs: below threshold → near-zero (clear air),
-    // above → bright scattering. pow(x, 3) crushes the low end so clear
-    // regions are truly dark even after HDR tonemapping.
     let sharp = smoothstep(0.2, 0.6, n);
     let density = sharp * sharp * sharp;
     let turb = mix(1.0, density, turb_str);
 
-    return vec4(in.col * beer * edge * phase * strength * vcomp * turb, 1.0);
+    return vec4(in.col * beer * edge * phase * view_atten * strength * vcomp * turb, 1.0);
 }
 "#;
 
