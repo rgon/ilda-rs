@@ -18,7 +18,6 @@ pub fn stream_points(
     }
 
     let socket = UdpSocket::bind("0.0.0.0:0")?;
-    let point_interval = Duration::from_secs_f64(1.0 / scan_rate as f64);
 
     // Flatten all frames into one point sequence.
     let all_points: Vec<LaserPoint> = frames.iter().flat_map(|f| f.iter().copied()).collect();
@@ -34,9 +33,10 @@ pub fn stream_points(
     let mut buf = [0u8; 1500];
     let mut sequence: u16 = 0;
     let mut iteration = 0u32;
+    let mut points_sent: u64 = 0;
+    let start = Instant::now();
 
     loop {
-        let start = Instant::now();
         let mut offset = 0;
 
         while offset < total_points {
@@ -46,11 +46,11 @@ pub fn stream_points(
             socket.send_to(&buf[..len], target)?;
 
             sequence = sequence.wrapping_add(1);
+            points_sent += chunk.len() as u64;
             offset = chunk_end;
 
-            // Pace sending: wait for the time it takes to play this chunk.
             let elapsed = start.elapsed();
-            let expected = point_interval * offset as u32;
+            let expected = Duration::from_secs_f64(points_sent as f64 / scan_rate as f64);
             if expected > elapsed {
                 std::thread::sleep(expected - elapsed);
             }
@@ -60,8 +60,6 @@ pub fn stream_points(
         if loops > 0 && iteration >= loops {
             break;
         }
-        // Brief inter-frame gap (real device would loop seamlessly via its ring buffer).
-        std::thread::sleep(Duration::from_millis(50));
     }
 
     println!("streaming complete ({iteration} loops)");
