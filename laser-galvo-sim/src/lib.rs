@@ -43,8 +43,10 @@ pub struct GalvoParams {
     // -- Motor mechanical --
 
     /// Rotor + mirror moment of inertia [kg·m²].
-    /// Dominates the system's natural frequency. A 3 mm mirror on a
-    /// CT6215-class rotor is ~2e-8; a 6 mm mirror is ~1.5e-7.
+    /// Dominates the system's natural frequency. Real values from
+    /// datasheets: CT6215H rotor = 0.011 g·cm² ≈ 1.1e-9 kg·m²,
+    /// CT6900H rotor = 0.0019 g·cm² ≈ 1.9e-10 kg·m². With mirror
+    /// load, typical range is 3e-10 (small fast) to 5e-9 (budget).
     pub inertia: f32,
 
     /// Viscous damping coefficient [N·m·s/rad].
@@ -169,17 +171,17 @@ impl GalvoParams {
 /// only at ~12 kpps.
 pub fn preset_budget() -> GalvoParams {
     let mut p = GalvoParams {
-        inertia: 1.5e-7,
-        damping: 5e-5,
-        torque_const: 2.5e-3,
-        back_emf_const: 2.5e-3,
+        inertia: 5.0e-9,
+        damping: 1e-5,
+        torque_const: 2.0e-3,
+        back_emf_const: 2.0e-3,
         coil_resistance: 5.0,
         max_angle: 0.175,            // ±10° mechanical hard stop
         projection_angle: 0.070,     // 8° optical (ILDA test standard)
         kp: 0.0,
         ki: 0.0,
         kd: 0.0,
-        supply_voltage: 15.0,
+        supply_voltage: 12.0,
         integral_limit: f32::MAX,
         substeps: 8,
     };
@@ -192,8 +194,8 @@ pub fn preset_budget() -> GalvoParams {
 /// critically damped for zero overshoot on step inputs.
 pub fn preset_standard() -> GalvoParams {
     let mut p = GalvoParams {
-        inertia: 2.0e-8,
-        damping: 8e-6,
+        inertia: 2.0e-9,
+        damping: 2e-6,
         torque_const: 1.5e-3,
         back_emf_const: 1.5e-3,
         coil_resistance: 3.5,
@@ -215,10 +217,10 @@ pub fn preset_standard() -> GalvoParams {
 /// underdamping for speed. Modelled after CT6900H / ScannerMAX class.
 pub fn preset_fast() -> GalvoParams {
     let mut p = GalvoParams {
-        inertia: 5.0e-9,
-        damping: 3e-6,
-        torque_const: 1.0e-3,
-        back_emf_const: 1.0e-3,
+        inertia: 3.0e-10,
+        damping: 1e-6,
+        torque_const: 0.8e-3,
+        back_emf_const: 0.8e-3,
         coil_resistance: 2.5,
         max_angle: 0.14,            // ±8° mechanical hard stop
         projection_angle: 0.070,    // 8° optical (ILDA test standard)
