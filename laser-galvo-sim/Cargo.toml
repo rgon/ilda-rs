@@ -1,0 +1,11 @@
+[package]
+name = "laser-galvo-sim"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+libm = "0.2"

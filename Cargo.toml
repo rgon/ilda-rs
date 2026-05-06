@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "laser-protocol",
     "laser-optimizer",
+    "laser-galvo-sim",
     "laser-preview",
     "laser-sender",
     "laser-hw",

@@ -2,6 +2,7 @@ use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use laser_galvo_sim::GalvoScanner;
 use laser_protocol::point::LaserPoint;
 use laser_protocol::wire::{self, MsgType, PacketHeader, StatusPayload, DeviceState};
 use laser_protocol::{DEFAULT_PORT, DEFAULT_SCAN_RATE};
@@ -24,9 +25,73 @@ const VEL_REF_LEN: f32 = 10.0;
 const VEL_MIN_COMP: f32 = 0.1;
 const VEL_MAX_COMP: f32 = 20.0;
 
+/// A point after galvo simulation: carries the *simulated* position
+/// (where the mirror actually is) together with the original point's
+/// color, intensity, and blanking state.
+struct SimPoint {
+    x: i16,
+    y: i16,
+    color: LaserPoint,
+}
+
+impl SimPoint {
+    fn is_blanked(&self) -> bool {
+        self.color.is_blanked()
+    }
+}
+
 fn main() {
+    // Parse CLI: --galvo <preset> [--angle <degrees>]
+    // Presets: budget, standard, fast. Angle: total optical projection
+    // angle in degrees (default 8° = ILDA test standard).
+    let args: Vec<String> = std::env::args().collect();
+    let galvo_preset = args.iter().position(|a| a == "--galvo").map(|i| {
+        args.get(i + 1)
+            .map(|s| s.as_str())
+            .unwrap_or("standard")
+    });
+    let projection_deg: Option<f32> = args
+        .iter()
+        .position(|a| a == "--angle")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok());
+
+    let mut galvo: Option<GalvoScanner> = galvo_preset.map(|preset| {
+        let mut params = match preset {
+            "budget" => laser_galvo_sim::preset_budget(),
+            "standard" => laser_galvo_sim::preset_standard(),
+            "fast" => laser_galvo_sim::preset_fast(),
+            other => {
+                eprintln!("unknown galvo preset '{other}', using 'standard'");
+                laser_galvo_sim::preset_standard()
+            }
+        };
+        if let Some(deg) = projection_deg {
+            params.projection_angle = laser_galvo_sim::degrees_to_projection_angle(deg);
+        }
+        let proj_deg = params.projection_angle * 2.0 * 180.0 / std::f32::consts::PI;
+        let bw = laser_galvo_sim::estimate_bandwidth(&params);
+        let zeta = laser_galvo_sim::estimate_damping_ratio(&params);
+        let a_max = laser_galvo_sim::estimate_max_accel(&params);
+        eprintln!(
+            "galvo sim: preset={preset}  projection={proj_deg:.1}° optical  \
+             bandwidth={bw:.0} Hz  ζ={zeta:.2}  max_accel={a_max:.0} rad/s²  \
+             substeps={}",
+            params.substeps
+        );
+        GalvoScanner::new(params, DEFAULT_SCAN_RATE)
+    });
+
     let bind_addr = format!("0.0.0.0:{DEFAULT_PORT}");
     println!("laser-preview: listening on {bind_addr}");
+    if galvo.is_some() {
+        println!(
+            "  galvo simulation: enabled (--galvo {}, --angle adjusts projection)",
+            galvo_preset.unwrap()
+        );
+    } else {
+        println!("  galvo simulation: off (enable with --galvo <budget|standard|fast> [--angle <deg>])");
+    }
 
     let points = Arc::new(Mutex::new(Vec::<LaserPoint>::with_capacity(DISPLAY_BUFFER_SIZE)));
     let points_rx = Arc::clone(&points);
@@ -105,7 +170,7 @@ fn main() {
     // Carries the last point across frames so the velocity at the first
     // point of a new batch is still computed correctly (rather than
     // defaulting to neutral when each frame's batch is short).
-    let mut prev_for_velocity: Option<LaserPoint> = None;
+    let mut prev_for_velocity: Option<(i16, i16)> = None;
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
         // Fade existing pixels (phosphor decay).
@@ -125,51 +190,59 @@ fn main() {
         };
 
         if !pts.is_empty() {
-            // Per-point velocity compensation. v_comp[i] is computed from
-            // the pixel-space distance between point i-1 and point i —
-            // i.e. the velocity at which the galvo arrived at point i.
-            // Blanked points participate in the time budget (constant
-            // scan rate), so a lit point preceded by a blanked traversal
-            // still gets the right velocity.
-            let mut v_comp: Vec<f32> = Vec::with_capacity(pts.len());
+            // Run points through the galvo simulation (if enabled).
+            // Each point is stepped through the sim at the scan rate;
+            // the sim output replaces the commanded position. When
+            // galvo sim is off, positions pass through unchanged.
+            let sim_pts: Vec<SimPoint> = pts
+                .iter()
+                .map(|p| {
+                    let (sx, sy) = if let Some(g) = &mut galvo {
+                        g.step(p.x, p.y)
+                    } else {
+                        (p.x, p.y)
+                    };
+                    SimPoint {
+                        x: sx,
+                        y: sy,
+                        color: *p,
+                    }
+                })
+                .collect();
+
+            // Velocity compensation uses the simulated positions — the
+            // actual distance the beam travels on screen, which may
+            // differ from the commanded distance when the galvo lags.
+            let mut v_comp: Vec<f32> = Vec::with_capacity(sim_pts.len());
             let mut prev = prev_for_velocity;
-            for p in &pts {
+            for sp in &sim_pts {
                 let comp = match prev {
-                    Some(pp) => {
-                        let dx = laser_to_px(p.x, WIDTH) as f32 - laser_to_px(pp.x, WIDTH) as f32;
-                        let dy = laser_to_px(p.y, HEIGHT) as f32 - laser_to_px(pp.y, HEIGHT) as f32;
+                    Some((px, py)) => {
+                        let dx = laser_to_px(sp.x, WIDTH) as f32 - laser_to_px(px, WIDTH) as f32;
+                        let dy = laser_to_px(sp.y, HEIGHT) as f32 - laser_to_px(py, HEIGHT) as f32;
                         let seg = (dx * dx + dy * dy).sqrt();
                         (VEL_REF_LEN / seg.max(1e-3)).clamp(VEL_MIN_COMP, VEL_MAX_COMP)
                     }
                     None => 1.0,
                 };
                 v_comp.push(comp);
-                prev = Some(*p);
+                prev = Some((sp.x, sp.y));
             }
-            prev_for_velocity = pts.last().copied();
+            prev_for_velocity = sim_pts.last().map(|sp| (sp.x, sp.y));
 
-            for i in 0..pts.len().saturating_sub(1) {
-                let a = &pts[i];
-                let b = &pts[i + 1];
+            for i in 0..sim_pts.len().saturating_sub(1) {
+                let a = &sim_pts[i];
+                let b = &sim_pts[i + 1];
                 if a.is_blanked() || b.is_blanked() {
                     continue;
                 }
-                // Average comp across the segment endpoints — Bresenham
-                // draws a flat-color line, so per-line scaling is the
-                // best we can do without a per-pixel interpolator.
                 let comp = (v_comp[i] + v_comp[i + 1]) * 0.5;
-                let color = scale_color(point_color(b), comp);
-                draw_line(&mut framebuf, a, b, color);
+                let color = scale_color(point_color(&b.color), comp);
+                draw_line_xy(&mut framebuf, a.x, a.y, b.x, b.y, color);
 
-                // Halo stamp for slow/stopped points. A 1-pixel line at a
-                // dwell coordinate caps at 255/channel under additive
-                // blending — invisible against streaks. Real laser dots
-                // bloom outward; we approximate by stamping a small disk
-                // whose radius grows with comp. comp ≤ 1 → no extra
-                // (already a streak); comp = 20 → ~3px radius dot.
                 let halo_r = ((comp - 1.0).max(0.0).sqrt() * 0.9) as i32;
                 if halo_r > 0 {
-                    stamp_disk(&mut framebuf, b, halo_r, color);
+                    stamp_disk_xy(&mut framebuf, b.x, b.y, halo_r, color);
                 }
             }
         }
@@ -196,12 +269,12 @@ fn laser_to_px(val: i16, dimension: usize) -> usize {
     px.clamp(0, (dimension - 1) as isize) as usize
 }
 
-/// Bresenham line drawing.
-fn draw_line(buf: &mut [u32], a: &LaserPoint, b: &LaserPoint, color: u32) {
-    let x0 = laser_to_px(a.x, WIDTH) as isize;
-    let y0 = laser_to_px(a.y, HEIGHT) as isize;
-    let x1 = laser_to_px(b.x, WIDTH) as isize;
-    let y1 = laser_to_px(b.y, HEIGHT) as isize;
+/// Bresenham line drawing between two ILDA-coordinate endpoints.
+fn draw_line_xy(buf: &mut [u32], ax: i16, ay: i16, bx: i16, by: i16, color: u32) {
+    let x0 = laser_to_px(ax, WIDTH) as isize;
+    let y0 = laser_to_px(ay, HEIGHT) as isize;
+    let x1 = laser_to_px(bx, WIDTH) as isize;
+    let y1 = laser_to_px(by, HEIGHT) as isize;
 
     let dx = (x1 - x0).abs();
     let dy = -(y1 - y0).abs();
@@ -214,7 +287,6 @@ fn draw_line(buf: &mut [u32], a: &LaserPoint, b: &LaserPoint, color: u32) {
     loop {
         if x >= 0 && x < WIDTH as isize && y >= 0 && y < HEIGHT as isize {
             let idx = y as usize * WIDTH + x as usize;
-            // Additive blending (simulates laser brightness stacking).
             buf[idx] = add_color(buf[idx], color);
         }
         if x == x1 && y == y1 {
@@ -232,11 +304,11 @@ fn draw_line(buf: &mut [u32], a: &LaserPoint, b: &LaserPoint, color: u32) {
     }
 }
 
-/// Stamp a filled disk of given pixel radius at point `p`, additively.
+/// Stamp a filled disk at an ILDA-coordinate position, additively.
 /// Falloff is quadratic toward the edge (1 - r²/R²).
-fn stamp_disk(buf: &mut [u32], p: &LaserPoint, radius: i32, color: u32) {
-    let cx = laser_to_px(p.x, WIDTH) as i32;
-    let cy = laser_to_px(p.y, HEIGHT) as i32;
+fn stamp_disk_xy(buf: &mut [u32], px: i16, py: i16, radius: i32, color: u32) {
+    let cx = laser_to_px(px, WIDTH) as i32;
+    let cy = laser_to_px(py, HEIGHT) as i32;
     let r2 = (radius * radius) as f32;
     for dy in -radius..=radius {
         for dx in -radius..=radius {
