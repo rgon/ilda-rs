@@ -177,9 +177,9 @@ fn cone_sample_pos(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32
 }
 
 fn fog_turb(world_pos: vec3<f32>, time: f32, turb_str: f32) -> f32 {
-    let drift = vec3(time * 0.03, time * 0.05, time * -0.02);
-    let n1 = noise3s(world_pos * 4.0 + drift);
-    let n2 = noise3s(world_pos * 9.0 - drift * 2.0 + vec3(7.3, 3.1, 11.7));
+    let wind = vec3(0.8, 0.4, 0.24) * time;
+    let n1 = noise3s(world_pos * 4.0 + wind);
+    let n2 = noise3s(world_pos * 9.0 + wind * 0.7 + vec3(7.3, 3.1, 11.7));
     let n = n1 * 0.6 + n2 * 0.4;
     let sharp = smoothstep(0.2, 0.6, n);
     let density = sharp * sharp * sharp;
@@ -501,9 +501,9 @@ struct VOut {
     //     baseline, clear patches attenuate it.
     let turb_str = u.src.w;
     let time = u.cam.w;
-    let drift = vec3(time * 0.03, time * 0.05, time * -0.02);
-    let n1 = noise3(in.world_pos * 4.0 + drift);
-    let n2 = noise3(in.world_pos * 9.0 - drift * 2.0 + vec3(7.3, 3.1, 11.7));
+    let wind = vec3(0.8, 0.4, 0.24) * time;
+    let n1 = noise3(in.world_pos * 4.0 + wind);
+    let n2 = noise3(in.world_pos * 9.0 + wind * 0.7 + vec3(7.3, 3.1, 11.7));
     let n = n1 * 0.6 + n2 * 0.4;
     // Sharpen into distinct puffs: below threshold → near-zero (clear air),
     // above → bright scattering. pow(x, 3) crushes the low end so clear
