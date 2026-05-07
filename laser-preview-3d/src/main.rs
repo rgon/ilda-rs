@@ -399,10 +399,11 @@ fn hash21(p: vec2<f32>) -> f32 {
         laser = mix(l0, blurred, bloom_str);
     }
 
-    // Composite and tonemap.
-    var c = scene + laser;
-    c = max(c, vec3(0.0));
-    c = c / (c + 1.0);
+    // Composite and tonemap (luminance-based Reinhard preserves saturation).
+    var c = max(scene + laser, vec3(0.0));
+    let lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    let mapped = lum / (1.0 + lum);
+    c = c * (mapped / max(lum, 1e-6));
     c = pow(c, vec3(1.0 / 2.2));
 
     let time = u.cam.w;
@@ -1086,6 +1087,8 @@ impl State {
         let vp = Mat4::perspective_rh(55f32.to_radians(), aspect, 0.1, 50.0)
             * Mat4::look_at_rh(cam, center, Vec3::Y);
 
+        let srgb = |c: f32| -> f32 { c.powf(2.2) };
+
         let endpoint_world = |p: &LaserPoint| -> [f32; 3] {
             let tx = p.x as f32 / 32767.0 * 1.5;
             let ty = p.y as f32 / 32767.0 * 1.5;
@@ -1102,9 +1105,9 @@ impl State {
         let laser_color = |p: &LaserPoint| -> [f32; 3] {
             let inten = p.intensity as f32 / 255.0;
             [
-                p.r as f32 / 255.0 * inten,
-                p.g as f32 / 255.0 * inten,
-                p.b as f32 / 255.0 * inten,
+                srgb(p.r as f32 / 255.0) * inten,
+                srgb(p.g as f32 / 255.0) * inten,
+                srgb(p.b as f32 / 255.0) * inten,
             ]
         };
         const REF_LEN: f32 = 0.05;
@@ -1181,7 +1184,7 @@ impl State {
             sl_yaw.sin() * sl_tilt.cos(), sl_tilt.sin(),
             sl_yaw.cos() * sl_tilt.cos(), 5.5_f32,
         ];
-        let sl_color = [1.0, 0.92, 0.78, 0.45_f32];
+        let sl_color = [srgb(1.0), srgb(0.92), srgb(0.78), 0.45_f32];
 
         let sl2_yaw = -t * 0.55 + 1.0;
         let sl2_tilt = -0.10_f32;
@@ -1190,13 +1193,13 @@ impl State {
             sl2_yaw.sin() * sl2_tilt.cos(), sl2_tilt.sin(),
             sl2_yaw.cos() * sl2_tilt.cos(), 5.0_f32,
         ];
-        let sl2_color = [0.7, 0.85, 1.0, 0.3_f32];
+        let sl2_color = [srgb(0.7), srgb(0.85), srgb(1.0), 0.3_f32];
 
         let sl3_max_tilt = 70.0_f32.to_radians();
         let sl3_tilt = 0.5 * (1.0 - (t * 0.7).cos()) * sl3_max_tilt;
         let sl3_apex = [0.0, -1.5, 0.5, 0.28_f32];
         let sl3_axis = [0.0, sl3_tilt.sin(), sl3_tilt.cos(), 5.5_f32];
-        let sl3_color = [0.0, 0.0, 1.0, 0.35_f32];
+        let sl3_color = [srgb(0.0), srgb(0.0), srgb(1.0), 0.35_f32];
 
         let sl4_yaw = t * 0.3 + 1.5;
         let sl4_tilt = -0.15_f32;
@@ -1207,7 +1210,7 @@ impl State {
             sl4_yaw.sin() * sl4_tilt.cos(), sl4_tilt.sin(),
             sl4_yaw.cos() * sl4_tilt.cos(), 9.0_f32,
         ];
-        let sl4_color = [0.0, 0.9, 1.0, 0.5_f32];
+        let sl4_color = [srgb(0.0), srgb(0.9), srgb(1.0), 0.5_f32];
         let sl4_inner = [sl4_inner_ang, 0.0, 0.0, 0.0];
 
         let uniforms = Uniforms {
