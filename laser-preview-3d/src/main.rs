@@ -652,7 +652,12 @@ impl State {
         eprintln!("GPU: {} ({:?})", info.name, info.backend);
 
         let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor::default(),
+            &wgpu::DeviceDescriptor {
+                label: Some("laser-preview"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
             None,
         ))
         .expect("failed to create device");
@@ -668,13 +673,23 @@ impl State {
             .unwrap_or(caps.formats[0]);
         eprintln!("Using format: {format:?}");
 
+        // Prefer Mailbox (uncapped, no tearing) > Immediate > Fifo (vsync-capped).
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            wgpu::PresentMode::Immediate
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        eprintln!("Present mode: {present_mode:?}");
+
         let size = win.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
@@ -1091,67 +1106,64 @@ impl State {
         const MAX_COMP: f32 = 3.0;
         const MIN_SEG: f32 = 0.004;
 
-        self.laser_verts.clear();
-        {
+        // Snapshot points under the lock, then release immediately so the
+        // UDP receiver thread is never blocked by vertex generation.
+        let pts_snapshot: Vec<LaserPoint> = {
             let pts = self.points.lock().unwrap();
-            let n = pts.len();
-            let max_pairs = (MAX_LASER_VERTS / 3).min(n.saturating_sub(1));
+            pts.clone()
+        };
 
-            let mut v_comp: Vec<f32> = Vec::with_capacity(n);
-            let mut prev_pos: Option<[f32; 3]> = None;
-            for p in pts.iter() {
-                let pos = endpoint_world(p);
-                let comp = match prev_pos {
-                    Some(pp) => {
-                        let dx = pos[0] - pp[0];
-                        let dy = pos[1] - pp[1];
-                        let dz = pos[2] - pp[2];
-                        let seg_len = (dx * dx + dy * dy + dz * dz).sqrt();
-                        (REF_LEN / seg_len.max(1e-6)).sqrt().clamp(MIN_COMP, MAX_COMP)
-                    }
-                    None => 1.0,
-                };
-                v_comp.push(comp);
-                prev_pos = Some(pos);
+        self.laser_verts.clear();
+        let n = pts_snapshot.len();
+        let max_pairs = (MAX_LASER_VERTS / 3).min(n.saturating_sub(1));
+
+        // Pre-compute endpoints + colors once per point (was computed twice).
+        let endpoints: Vec<[f32; 3]> = pts_snapshot.iter().map(|p| endpoint_world(p)).collect();
+        let colors: Vec<[f32; 3]> = pts_snapshot.iter().map(|p| laser_color(p)).collect();
+
+        let mut v_comp: Vec<f32> = Vec::with_capacity(n);
+        for i in 0..n {
+            let comp = if i > 0 {
+                let dx = endpoints[i][0] - endpoints[i - 1][0];
+                let dy = endpoints[i][1] - endpoints[i - 1][1];
+                let dz = endpoints[i][2] - endpoints[i - 1][2];
+                let seg_len = (dx * dx + dy * dy + dz * dz).sqrt();
+                (REF_LEN / seg_len.max(1e-6)).sqrt().clamp(MIN_COMP, MAX_COMP)
+            } else {
+                1.0
+            };
+            v_comp.push(comp);
+        }
+
+        for i in 0..max_pairs {
+            if pts_snapshot[i].is_blanked() || pts_snapshot[i + 1].is_blanked() {
+                continue;
             }
-
-            for i in 0..max_pairs {
-                let a = &pts[i];
-                let b = &pts[i + 1];
-                if a.is_blanked() || b.is_blanked() {
-                    continue;
-                }
-                let ca = laser_color(a);
-                let cb = laser_color(b);
-                let cs = [
-                    (ca[0] + cb[0]) * 0.5,
-                    (ca[1] + cb[1]) * 0.5,
-                    (ca[2] + cb[2]) * 0.5,
-                ];
-                let pa = endpoint_world(a);
-                let pb = endpoint_world(b);
-                let comp_a = v_comp[i];
-                let comp_b = v_comp[i + 1];
-                let comp_s = (comp_a + comp_b) * 0.5;
-
-                let dx = pb[0] - pa[0];
-                let dy = pb[1] - pa[1];
-                let dz = pb[2] - pa[2];
-                let seg = (dx * dx + dy * dy + dz * dz).sqrt();
-                if seg < MIN_SEG {
-                    continue;
-                }
-
-                self.laser_verts.push(LaserVertex {
-                    pos: SOURCE, color: cs, bary: [1.0, 0.0, 0.0], vel_comp: comp_s,
-                });
-                self.laser_verts.push(LaserVertex {
-                    pos: pa, color: ca, bary: [0.0, 1.0, 0.0], vel_comp: comp_a,
-                });
-                self.laser_verts.push(LaserVertex {
-                    pos: pb, color: cb, bary: [0.0, 0.0, 1.0], vel_comp: comp_b,
-                });
+            let pa = endpoints[i];
+            let pb = endpoints[i + 1];
+            let dx = pb[0] - pa[0];
+            let dy = pb[1] - pa[1];
+            let dz = pb[2] - pa[2];
+            let seg = (dx * dx + dy * dy + dz * dz).sqrt();
+            if seg < MIN_SEG {
+                continue;
             }
+            let ca = colors[i];
+            let cb = colors[i + 1];
+            let cs = [(ca[0] + cb[0]) * 0.5, (ca[1] + cb[1]) * 0.5, (ca[2] + cb[2]) * 0.5];
+            let comp_a = v_comp[i];
+            let comp_b = v_comp[i + 1];
+            let comp_s = (comp_a + comp_b) * 0.5;
+
+            self.laser_verts.push(LaserVertex {
+                pos: SOURCE, color: cs, bary: [1.0, 0.0, 0.0], vel_comp: comp_s,
+            });
+            self.laser_verts.push(LaserVertex {
+                pos: pa, color: ca, bary: [0.0, 1.0, 0.0], vel_comp: comp_a,
+            });
+            self.laser_verts.push(LaserVertex {
+                pos: pb, color: cb, bary: [0.0, 0.0, 1.0], vel_comp: comp_b,
+            });
         }
         let laser_vert_count = self.laser_verts.len() as u32;
 
@@ -1243,7 +1255,8 @@ impl State {
             pass.draw(0..3, 0..1);
         }
 
-        // Pass 2: Laser triangles → full-res HDR (always clear; draw if data).
+        // Pass 2: Laser triangles → full-res HDR. Clear is always needed
+        // (tonemap reads this texture), but skip draw setup when empty.
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("laser-pass"),
