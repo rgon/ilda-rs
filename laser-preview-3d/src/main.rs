@@ -23,7 +23,6 @@ const MAX_LASER_VERTS: usize = DISPLAY_BUF * 3;
 const BEAM_LEN: f32 = 50.0;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const SCENE_SCALE: u32 = 2;
 const NOISE_SIZE: u32 = 64;
 
 #[repr(C)]
@@ -334,9 +333,7 @@ struct VOut {
     if turb_str > 0.1 {
         let time = u.cam.w;
         let wind = vec3(0.8, 0.4, 0.24) * time;
-        let n1 = textureSample(noise_tex, noise_samp, (in.world_pos * 4.0 + wind) * NS).r;
-        let n2 = textureSample(noise_tex, noise_samp, (in.world_pos * 9.0 + wind * 0.7 + vec3(7.3, 3.1, 11.7)) * NS).r;
-        let n = n1 * 0.6 + n2 * 0.4;
+        let n = textureSample(noise_tex, noise_samp, (in.world_pos * 4.0 + wind) * NS).r;
         let sharp = smoothstep(0.2, 0.6, n);
         let density = sharp * sharp * sharp;
         turb = mix(1.0, density, turb_str * 0.25);
@@ -350,6 +347,8 @@ const TONEMAP_SHADER: &str = r#"
 struct U {
     inv_vp: mat4x4<f32>,
     cam: vec4<f32>,
+    src: vec4<f32>,
+    par: vec4<f32>,
 }
 
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
@@ -379,15 +378,26 @@ fn hash21(p: vec2<f32>) -> f32 {
     // Already smooth — no blur needed.
     let scene = textureSample(scene_tex, tex_samp, in.uv).rgb;
 
-    // Laser: 5-tap bloom blur on full-res HDR.
-    let dims = vec2<f32>(textureDimensions(laser_tex));
-    let t = 1.0 / dims;
     let l0 = textureSample(laser_tex, tex_samp, in.uv).rgb;
-    let ln = textureSample(laser_tex, tex_samp, in.uv + vec2(0.0,  t.y)).rgb;
-    let ls = textureSample(laser_tex, tex_samp, in.uv - vec2(0.0,  t.y)).rgb;
-    let le = textureSample(laser_tex, tex_samp, in.uv + vec2( t.x, 0.0)).rgb;
-    let lw = textureSample(laser_tex, tex_samp, in.uv - vec2( t.x, 0.0)).rgb;
-    let laser = l0 * 0.6 + (ln + ls + le + lw) * 0.1;
+    let bloom_str = u.par.z;
+    var laser = l0;
+    if bloom_str > 0.0 {
+        let dims = vec2<f32>(textureDimensions(laser_tex));
+        let t = 1.0 / dims;
+        let t2 = t * 2.0;
+        let n1 = textureSample(laser_tex, tex_samp, in.uv + vec2(0.0,  t.y)).rgb;
+        let s1 = textureSample(laser_tex, tex_samp, in.uv - vec2(0.0,  t.y)).rgb;
+        let e1 = textureSample(laser_tex, tex_samp, in.uv + vec2( t.x, 0.0)).rgb;
+        let w1 = textureSample(laser_tex, tex_samp, in.uv - vec2( t.x, 0.0)).rgb;
+        let n2 = textureSample(laser_tex, tex_samp, in.uv + vec2(0.0, t2.y)).rgb;
+        let s2 = textureSample(laser_tex, tex_samp, in.uv - vec2(0.0, t2.y)).rgb;
+        let e2 = textureSample(laser_tex, tex_samp, in.uv + vec2(t2.x, 0.0)).rgb;
+        let w2 = textureSample(laser_tex, tex_samp, in.uv - vec2(t2.x, 0.0)).rgb;
+        let ring1 = (n1 + s1 + e1 + w1) * 0.25;
+        let ring2 = (n2 + s2 + e2 + w2) * 0.25;
+        let blurred = l0 * 0.5 + ring1 * 0.35 + ring2 * 0.15;
+        laser = mix(l0, blurred, bloom_str);
+    }
 
     // Composite and tonemap.
     var c = scene + laser;
@@ -625,6 +635,7 @@ struct State {
     fxaa_bg: wgpu::BindGroup,
     fxaa_enabled: bool,
     fog_strength: f32,
+    bloom_strength: f32,
     t0: Instant,
     frame_count: u32,
     fps_time: Instant,
@@ -636,7 +647,7 @@ struct State {
 }
 
 impl State {
-    fn new(win: Arc<Window>, pts: Arc<Mutex<Vec<LaserPoint>>>, fxaa_enabled: bool, fog_strength: f32) -> Self {
+    fn new(win: Arc<Window>, pts: Arc<Mutex<Vec<LaserPoint>>>, fxaa_enabled: bool, fog_strength: f32, bloom_strength: f32) -> Self {
         let inst = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let surface = inst.create_surface(win.clone()).unwrap();
         let adapter = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
@@ -932,11 +943,7 @@ impl State {
             ],
         });
 
-        let scene_hdr_view = create_hdr_view(
-            &device,
-            (config.width / SCENE_SCALE).max(1),
-            (config.height / SCENE_SCALE).max(1),
-        );
+        let scene_hdr_view = create_hdr_view(&device, config.width, config.height);
         let hdr_view = create_hdr_view(&device, config.width, config.height);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("hdr-sampler"),
@@ -1028,6 +1035,7 @@ impl State {
             fxaa_bg,
             fxaa_enabled,
             fog_strength,
+            bloom_strength,
             t0: Instant::now(),
             frame_count: 0,
             fps_time: Instant::now(),
@@ -1044,11 +1052,7 @@ impl State {
             self.config.width = width;
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
-            self.scene_hdr_view = create_hdr_view(
-                &self.device,
-                (width / SCENE_SCALE).max(1),
-                (height / SCENE_SCALE).max(1),
-            );
+            self.scene_hdr_view = create_hdr_view(&self.device, width, height);
             self.hdr_view = create_hdr_view(&self.device, width, height);
             self.tonemap_bg = create_tonemap_bg(
                 &self.device,
@@ -1210,7 +1214,7 @@ impl State {
             inv_vp: vp.inverse().to_cols_array_2d(),
             cam_pos: [cam.x, cam.y, cam.z, t],
             source: [SOURCE[0], SOURCE[1], SOURCE[2], self.fog_strength],
-            params: [1.0, 0.18, WALL_Z, 0.8],
+            params: [1.0, 0.18, self.bloom_strength, 0.8],
             sl_apex, sl_axis, sl_color,
             sl2_apex, sl2_axis, sl2_color,
             sl3_apex, sl3_axis, sl3_color,
@@ -1361,6 +1365,7 @@ struct App {
     points: Arc<Mutex<Vec<LaserPoint>>>,
     fxaa_enabled: bool,
     fog_strength: f32,
+    bloom_strength: f32,
 }
 
 impl ApplicationHandler for App {
@@ -1377,7 +1382,7 @@ impl ApplicationHandler for App {
             )
             .unwrap(),
         );
-        self.state = Some(State::new(w, self.points.clone(), self.fxaa_enabled, self.fog_strength));
+        self.state = Some(State::new(w, self.points.clone(), self.fxaa_enabled, self.fog_strength, self.bloom_strength));
     }
 
     fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
@@ -1433,6 +1438,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     let fxaa_enabled = std::env::args().any(|a| a == "--fxaa");
+    let no_bloom = std::env::args().any(|a| a == "--no-bloom");
 
     let args: Vec<String> = std::env::args().collect();
     let fog_strength: f32 = args
@@ -1441,6 +1447,7 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0.15);
+    let bloom_strength: f32 = if no_bloom { 0.0 } else { 1.0 };
 
     let points = Arc::new(Mutex::new(Vec::<LaserPoint>::with_capacity(DISPLAY_BUF)));
 
@@ -1482,6 +1489,10 @@ fn main() {
         if fxaa_enabled { "on" } else { "off" }
     );
     println!("  fog turbulence: {fog_strength:.2}  (set with --fog <0.0-1.0>)");
+    println!(
+        "  bloom: {}  (disable with --no-bloom)",
+        if no_bloom { "off" } else { "on" }
+    );
     println!("  Camera orbits automatically. Close window or Ctrl+C to exit.");
 
     let el = EventLoop::new().unwrap();
@@ -1490,6 +1501,7 @@ fn main() {
         points,
         fxaa_enabled,
         fog_strength,
+        bloom_strength,
     })
     .unwrap();
 }
