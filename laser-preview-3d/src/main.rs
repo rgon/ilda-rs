@@ -19,71 +19,36 @@ const H: u32 = 800;
 const WALL_Z: f32 = 2.5;
 const SOURCE: [f32; 3] = [0.0, -1.2, -1.0];
 const DISPLAY_BUF: usize = 4096;
-// Up to ~3 vertices per laser point (one triangle for each consecutive
-// pair, source vertex shared). With DISPLAY_BUF = 4096 points, we may
-// emit up to ~12k triangle vertices per frame.
 const MAX_LASER_VERTS: usize = DISPLAY_BUF * 3;
-// Laser beams extend this far past the conceptual wall — long enough to
-// pass the camera when a beam is aimed at it.
 const BEAM_LEN: f32 = 50.0;
-// Offscreen HDR render target. 16-bit float per channel = ~64K dynamic
-// range, plenty for our additive scene. Tone-mapping happens in a
-// post-process pass that reads from this texture.
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-// Intermediate target between the tonemap pass and the FXAA pass. Tonemap
-// outputs gamma-corrected values; FXAA needs a sampleable texture in
-// perceptual space (luma comparisons) — exactly what Rgba8Unorm holding
-// post-gamma values gives us. Surface format would also work but is
-// platform-dependent; pinning to Rgba8Unorm keeps the AA pass portable.
 const LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const SCENE_SCALE: u32 = 2;
+const NOISE_SIZE: u32 = 64;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct Uniforms {
     inv_vp: [[f32; 4]; 4],
-    cam_pos: [f32; 4],  // .w = time
-    source: [f32; 4],   // .w = turbulence strength
-    params: [f32; 4],   // .x = fog_density, .z = wall_z
-    sl_apex: [f32; 4],   // searchlight 1 (diffuse): apex xyz, .w = half-angle
-    sl_axis: [f32; 4],   // searchlight 1: unit axis xyz, .w = length
-    sl_color: [f32; 4],  // searchlight 1: rgb, .a = intensity
-    sl2_apex: [f32; 4],  // searchlight 2 (sharp): apex xyz, .w = half-angle
-    sl2_axis: [f32; 4],  // searchlight 2: unit axis xyz, .w = length
-    sl2_color: [f32; 4], // searchlight 2: rgb, .a = intensity
-    sl3_apex: [f32; 4],  // searchlight 3 (wide blue, horizontal): apex xyz, .w = half-angle
-    sl3_axis: [f32; 4],  // searchlight 3: unit axis xyz, .w = length
-    sl3_color: [f32; 4], // searchlight 3: rgb, .a = intensity
-    sl4_apex: [f32; 4],  // searchlight 4 (donut): apex xyz, .w = OUTER half-angle
-    sl4_axis: [f32; 4],  // searchlight 4: unit axis xyz, .w = length
-    sl4_color: [f32; 4], // searchlight 4: rgb, .a = intensity
-    sl4_inner: [f32; 4], // searchlight 4: .x = INNER half-angle (rest reserved)
-    vp: [[f32; 4]; 4],   // forward view-projection (used by the laser pipeline)
+    cam_pos: [f32; 4],
+    source: [f32; 4],
+    params: [f32; 4],
+    sl_apex: [f32; 4],
+    sl_axis: [f32; 4],
+    sl_color: [f32; 4],
+    sl2_apex: [f32; 4],
+    sl2_axis: [f32; 4],
+    sl2_color: [f32; 4],
+    sl3_apex: [f32; 4],
+    sl3_axis: [f32; 4],
+    sl3_color: [f32; 4],
+    sl4_apex: [f32; 4],
+    sl4_axis: [f32; 4],
+    sl4_color: [f32; 4],
+    sl4_inner: [f32; 4],
+    vp: [[f32; 4]; 4],
 }
 
-// Vertex format for the laser triangle pipeline. Each consecutive pair of
-// unblanked laser points emits one triangle (source, P_i, P_{i+1}) — the
-// surface the laser sweeps in 3D between two scanner positions.
-//
-// `bary` is the per-vertex barycentric weight, used in the fragment shader
-// to make triangle EDGES bright and INTERIORS dim. Without this, every
-// pixel inside the projected triangle contributes its full color, and
-// hundreds of overlapping triangles accumulate to a uniform color wash.
-// Vertex 0 (SOURCE):    bary = (1, 0, 0)  → "α slot"
-// Vertex 1 (P_i):       bary = (0, 1, 0)  → "β slot"
-// Vertex 2 (P_{i+1}):   bary = (0, 0, 1)  → "γ slot"
-// In the fragment min(α, β, γ) is small at all 3 edges, large in the
-// interior. exp(−k·min) gives bright lines on the edges and dim center.
-//
-// `vel_comp` is per-point dwell-time / velocity compensation. The galvos
-// scan at a constant point rate (one ILDA point per dt). The segment
-// length |P_i − P_{i−1}| is therefore proportional to scan velocity, and
-// brightness per unit wall area scales as 1/velocity (slow scan → energy
-// concentrated; fast scan → energy spread thin). We precompute a
-// per-point factor REF_LEN/|ΔP| (clamped) and pass it as a vertex
-// attribute. The rasterizer interpolates it across the triangle, so a
-// segment that *enters* a corner slowly and *exits* fast brightens
-// asymmetrically — matching reality. Blanked points still contribute to
-// the velocity calc because they consume one dt of galvo travel time.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct LaserVertex {
@@ -93,29 +58,35 @@ struct LaserVertex {
     vel_comp: f32,
 }
 
+// ---------------------------------------------------------------------------
+// Shaders
+// ---------------------------------------------------------------------------
+
 const SHADER: &str = r#"
 struct Uniforms {
     inv_vp: mat4x4<f32>,
     cam: vec4<f32>,
     src: vec4<f32>,
     par: vec4<f32>,
-    sl_apex: vec4<f32>,   // searchlight 1: .xyz apex, .w half-angle
-    sl_axis: vec4<f32>,   // searchlight 1: .xyz unit axis, .w length
-    sl_color: vec4<f32>,  // searchlight 1: .rgb color, .a intensity
-    sl2_apex: vec4<f32>,  // searchlight 2: .xyz apex, .w half-angle
-    sl2_axis: vec4<f32>,  // searchlight 2: .xyz unit axis, .w length
-    sl2_color: vec4<f32>, // searchlight 2: .rgb color, .a intensity
-    sl3_apex: vec4<f32>,  // searchlight 3: .xyz apex, .w half-angle
-    sl3_axis: vec4<f32>,  // searchlight 3: .xyz unit axis, .w length
-    sl3_color: vec4<f32>, // searchlight 3: .rgb color, .a intensity
-    sl4_apex: vec4<f32>,  // searchlight 4 (donut): .xyz apex, .w outer half-angle
-    sl4_axis: vec4<f32>,  // searchlight 4: .xyz unit axis, .w length
-    sl4_color: vec4<f32>, // searchlight 4: .rgb color, .a intensity
-    sl4_inner: vec4<f32>, // searchlight 4: .x inner half-angle
-    vp: mat4x4<f32>,      // forward view-projection (laser pipeline)
+    sl_apex: vec4<f32>,
+    sl_axis: vec4<f32>,
+    sl_color: vec4<f32>,
+    sl2_apex: vec4<f32>,
+    sl2_axis: vec4<f32>,
+    sl2_color: vec4<f32>,
+    sl3_apex: vec4<f32>,
+    sl3_axis: vec4<f32>,
+    sl3_color: vec4<f32>,
+    sl4_apex: vec4<f32>,
+    sl4_axis: vec4<f32>,
+    sl4_color: vec4<f32>,
+    sl4_inner: vec4<f32>,
+    vp: mat4x4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var noise_tex: texture_3d<f32>;
+@group(0) @binding(2) var noise_samp: sampler;
 
 struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> }
 
@@ -128,16 +99,15 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> }
     return o;
 }
 
-// Closest approach between ray (ro+rd*t, t≥0) and segment (a+e*s, s∈[0,1]).
-// Returns vec3(dist², t_on_ray, s_on_segment).
-// s: 0.0 = at point a (source), 1.0 = at point b (wall).
+const NS: f32 = 1.0 / 64.0;
+
 fn seg_dsq(ro: vec3<f32>, rd: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
     let e = b - a;
-    let f = ro - a;       // f = ro - a
-    let ee = dot(e, e);   // |e|²
-    let ed = dot(e, rd);  // e · rd
-    let ef = dot(e, f);   // e · (ro - a)
-    let df = dot(rd, f);  // rd · (ro - a)
+    let f = ro - a;
+    let ee = dot(e, e);
+    let ed = dot(e, rd);
+    let ef = dot(e, f);
+    let df = dot(rd, f);
     let dn = ee - ed * ed;
     var s: f32;
     if abs(dn) < 1e-8 { s = clamp(ef / max(ee, 1e-8), 0.0, 1.0); }
@@ -147,64 +117,10 @@ fn seg_dsq(ro: vec3<f32>, rd: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> vec3<f32
     return vec3(dot(d, d), t, s);
 }
 
-fn hash3(p: vec3<f32>) -> f32 {
-    var q = fract(p * 0.1031);
-    q += dot(q, q.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
-}
-
-fn hash31s(p: vec3<f32>) -> f32 {
-    var q = fract(p * vec3(0.1031, 0.1030, 0.0973));
-    q += dot(q, q.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
-}
-
-fn noise3s(p: vec3<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let w = f * f * (3.0 - 2.0 * f);
-    let x0 = mix(mix(hash31s(i), hash31s(i + vec3(1.0, 0.0, 0.0)), w.x),
-                 mix(hash31s(i + vec3(0.0, 1.0, 0.0)), hash31s(i + vec3(1.0, 1.0, 0.0)), w.x), w.y);
-    let x1 = mix(mix(hash31s(i + vec3(0.0, 0.0, 1.0)), hash31s(i + vec3(1.0, 0.0, 1.0)), w.x),
-                 mix(hash31s(i + vec3(0.0, 1.0, 1.0)), hash31s(i + vec3(1.0, 1.0, 1.0)), w.x), w.y);
-    return mix(x0, x1, w.z);
-}
-
-fn cone_sample_pos(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, len: f32) -> vec3<f32> {
-    let tip = apex + axis * len;
-    let r = seg_dsq(ro, rd, apex, tip);
-    return ro + rd * r.y;
-}
-
-fn fog_turb(world_pos: vec3<f32>, cam_pos: vec3<f32>, time: f32, turb_str: f32) -> f32 {
-    let wind = vec3(0.8, 0.4, 0.24) * time;
-    let n1 = noise3s(world_pos * 4.0 + wind);
-    let n2 = noise3s(world_pos * 9.0 + wind * 0.7 + vec3(7.3, 3.1, 11.7));
-    let n = n1 * 0.6 + n2 * 0.4;
-    let sharp = smoothstep(0.2, 0.6, n);
-    let density = sharp * sharp * sharp;
-    let turb = mix(1.0, density, turb_str);
-    let d_view = length(world_pos - cam_pos);
-    let sigma_view = 0.03 + turb_str * 0.1;
-    let view_atten = exp(-sigma_view * d_view);
-    return turb * view_atten;
-}
-
-// Searchlight cone parameters: returns (radial, phase*path*falloff).
-// - radial: closest distance from view ray to the cone axis, normalized
-//           against the cone's expected radius at that s (0 = on axis,
-//           1 = on cone surface, >1 = outside).
-// - phase*path*falloff: the same Mie phase × volumetric path-length
-//   compensation used for laser beams, additionally multiplied by an
-//   inverse-square distance falloff along the axis. Physically: a
-//   fixed-power cone spreads its energy over a cross-section whose area
-//   grows as s², so per-area density drops as 1/s². Without this, the
-//   cone would look uniformly bright from apex to tip; with it, the
-//   region near the apex is much brighter (more energy per square unit)
-//   and the cone fades toward its end.
-//   The (1 + s²·k) form keeps the apex finite (would otherwise diverge).
-fn cone_params(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>,
-               half_ang: f32, len: f32) -> vec2<f32> {
+// Combined cone evaluation. Returns (radial, phase*path*falloff, t_on_ray, 0).
+// Eliminates redundant seg_dsq that cone_sample_pos used to repeat.
+fn cone_eval(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>,
+             half_ang: f32, len: f32) -> vec4<f32> {
     let tip = apex + axis * len;
     let r = seg_dsq(ro, rd, apex, tip);
     let s = r.z;
@@ -215,22 +131,24 @@ fn cone_params(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>,
     let phase = cos_a2 * cos_a2 * 0.9 + 0.1;
     let path = inverseSqrt(max(1.0 - cos_a2, 0.025));
     let falloff = 1.0 / (1.0 + s * s * 8.0);
-    return vec2(radial, phase * path * falloff);
+    return vec4(radial, phase * path * falloff, r.y, 0.0);
 }
 
-// Path length of a ray inside a cone's *interior volume* (bounded apex→tip).
-// Solves the cone-surface quadratic A·t² + B·t + C = 0 from the implicit
-// equation cos²(α)·|v|² = v_axial² with v = ro+t·rd − apex, then clips the
-// "inside" interval to:
-//   - the ray (t ≥ 0)
-//   - the forward axial range (0 ≤ axial(t) ≤ len), excluding the mirror cone
-// The interpretation flips with the sign of A:
-//   A > 0 (ray more perpendicular than half-angle): inside is between the
-//          quadratic's two roots — the standard "ray crosses the cone twice".
-//   A < 0 (ray steeper-along-axis than the half-angle): inside is OUTSIDE
-//          the roots — the ray is mostly inside the cone, briefly leaving
-//          through the surface.
-//   A ≈ 0: degenerate, treat linearly.
+fn fog_turb(world_pos: vec3<f32>, cam_pos: vec3<f32>, time: f32, turb_str: f32) -> f32 {
+    let wind = vec3(0.8, 0.4, 0.24) * time;
+    let n1 = textureSample(noise_tex, noise_samp, (world_pos * 4.0 + wind) * NS).r;
+    let n2 = textureSample(noise_tex, noise_samp, (world_pos * 9.0 + wind * 0.7 + vec3(7.3, 3.1, 11.7)) * NS).r;
+    let n = n1 * 0.6 + n2 * 0.4;
+    let sharp = smoothstep(0.2, 0.6, n);
+    let density = sharp * sharp * sharp;
+    let turb = mix(1.0, density, turb_str * 0.25);
+    let d_view = length(world_pos - cam_pos);
+    let sigma_view = 0.03 + turb_str * 1.0;
+    let view_atten = exp(-sigma_view * d_view);
+    let scatter_boost = 1.0 + turb_str * 4.0;
+    return turb * view_atten * scatter_boost;
+}
+
 fn cone_path_len(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>,
                  half_ang: f32, len: f32) -> f32 {
     let f = ro - apex;
@@ -243,8 +161,6 @@ fn cone_path_len(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>,
     let A = ca2 - ed * ed;
     let B = 2.0 * (ca2 * df - ef * ed);
     let C = ca2 * ff - ef * ef;
-
-    // Forward axial range: t s.t. 0 ≤ ef + t·ed ≤ len, AND t ≥ 0 (ray).
     var t_lo: f32 = 0.0;
     var t_hi: f32 = 1.0e10;
     if abs(ed) > 1e-6 {
@@ -256,56 +172,27 @@ fn cone_path_len(ro: vec3<f32>, rd: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>,
         return 0.0;
     }
     if t_hi <= t_lo { return 0.0; }
-
     let disc = B * B - 4.0 * A * C;
-
-    // Degenerate A ≈ 0 — linear case
     if abs(A) < 1e-6 {
-        if abs(B) < 1e-6 {
-            return select(0.0, t_hi - t_lo, C < 0.0);
-        }
+        if abs(B) < 1e-6 { return select(0.0, t_hi - t_lo, C < 0.0); }
         let tr = -C / B;
         if B > 0.0 { return max(0.0, min(tr, t_hi) - t_lo); }
         else { return max(0.0, t_hi - max(tr, t_lo)); }
     }
-
-    if disc < 0.0 {
-        // No real roots — quadratic has constant sign. A<0 ⇒ always inside,
-        // A>0 ⇒ always outside.
-        return select(0.0, t_hi - t_lo, A < 0.0);
-    }
-
+    if disc < 0.0 { return select(0.0, t_hi - t_lo, A < 0.0); }
     let sd = sqrt(disc);
     let r1 = (-B - sd) / (2.0 * A);
     let r2 = (-B + sd) / (2.0 * A);
     let lo = min(r1, r2);
     let hi = max(r1, r2);
-
-    if A > 0.0 {
-        // Inside is [lo, hi] ∩ axial range
-        return max(0.0, min(hi, t_hi) - max(lo, t_lo));
-    } else {
-        // Inside is (axial range) \ [lo, hi]
+    if A > 0.0 { return max(0.0, min(hi, t_hi) - max(lo, t_lo)); }
+    else {
         let total = t_hi - t_lo;
         let hole = max(0.0, min(hi, t_hi) - max(lo, t_lo));
         return total - hole;
     }
 }
 
-// Full-screen bloom contribution from a cone. When the cone's axis is aimed
-// within its own half-angle of the camera (the camera is "in the beam"),
-// every pixel gets brightened by the cone's color — like the lens flare /
-// halo you see when a stage spotlight points right at you.
-//
-// Two factors:
-//   alignment: smoothstep(cos(half_ang), 1.0, cos_aim) where cos_aim is
-//              how directly the axis points at the camera. 0 at the edge of
-//              the emission cone, 1 when perfectly along the axis. Wide
-//              cones (low cos(half_ang)) start blooming at wider angles;
-//              narrow cones require near-direct alignment.
-//   distance:  1 / (1 + d²·k). Falls off with the apex-to-camera distance,
-//              so a close, aimed cone produces an intense bloom and a
-//              distant one produces a subtle one.
 fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) -> f32 {
     let to_cam = ro - apex;
     let dist = length(to_cam);
@@ -326,53 +213,47 @@ fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) ->
     let time = u.cam.w;
     let turb_str = u.src.w;
 
-    // Dark background
     var c = vec3(0.003, 0.003, 0.010);
 
-    // Searchlight 1: diffuse Gaussian falloff.
-    let p1 = cone_params(ro, rd, u.sl_apex.xyz, u.sl_axis.xyz, u.sl_apex.w, u.sl_axis.w);
-    let d1 = exp(-p1.x * p1.x * 4.0);
-    let sp1 = cone_sample_pos(ro, rd, u.sl_apex.xyz, u.sl_axis.xyz, u.sl_axis.w);
-    c += u.sl_color.rgb * u.sl_color.a * d1 * p1.y * fog * fog_turb(sp1, ro, time, turb_str);
+    // Searchlight 1: diffuse Gaussian. Early-exit skips fog when outside cone.
+    let e1 = cone_eval(ro, rd, u.sl_apex.xyz, u.sl_axis.xyz, u.sl_apex.w, u.sl_axis.w);
+    let d1 = exp(-e1.x * e1.x * 4.0);
+    if d1 > 0.001 {
+        let sp1 = ro + rd * e1.z;
+        c += u.sl_color.rgb * u.sl_color.a * d1 * e1.y * fog * fog_turb(sp1, ro, time, turb_str);
+    }
 
-    // Searchlight 2: smoothstep falloff — hard-edged spotlight.
-    let p2 = cone_params(ro, rd, u.sl2_apex.xyz, u.sl2_axis.xyz, u.sl2_apex.w, u.sl2_axis.w);
-    let d2 = smoothstep(1.0, 0.85, p2.x);
-    let sp2 = cone_sample_pos(ro, rd, u.sl2_apex.xyz, u.sl2_axis.xyz, u.sl2_axis.w);
-    c += u.sl2_color.rgb * u.sl2_color.a * d2 * p2.y * fog * fog_turb(sp2, ro, time, turb_str);
+    // Searchlight 2: hard-edged smoothstep.
+    let e2 = cone_eval(ro, rd, u.sl2_apex.xyz, u.sl2_axis.xyz, u.sl2_apex.w, u.sl2_axis.w);
+    let d2 = smoothstep(1.0, 0.85, e2.x);
+    if d2 > 0.001 {
+        let sp2 = ro + rd * e2.z;
+        c += u.sl2_color.rgb * u.sl2_color.a * d2 * e2.y * fog * fog_turb(sp2, ro, time, turb_str);
+    }
 
-    // Searchlight 3: wide blue, horizontal sweep.
-    let p3 = cone_params(ro, rd, u.sl3_apex.xyz, u.sl3_axis.xyz, u.sl3_apex.w, u.sl3_axis.w);
-    let d3 = exp(-p3.x * p3.x * 1.5);
-    let sp3 = cone_sample_pos(ro, rd, u.sl3_apex.xyz, u.sl3_axis.xyz, u.sl3_axis.w);
-    c += u.sl3_color.rgb * u.sl3_color.a * d3 * p3.y * fog * fog_turb(sp3, ro, time, turb_str);
+    // Searchlight 3: wide blue Gaussian.
+    let e3 = cone_eval(ro, rd, u.sl3_apex.xyz, u.sl3_axis.xyz, u.sl3_apex.w, u.sl3_axis.w);
+    let d3 = exp(-e3.x * e3.x * 1.5);
+    if d3 > 0.001 {
+        let sp3 = ro + rd * e3.z;
+        c += u.sl3_color.rgb * u.sl3_color.a * d3 * e3.y * fog * fog_turb(sp3, ro, time, turb_str);
+    }
 
     // Searchlight 4: donut (hollow cone).
     let outer_path = cone_path_len(ro, rd, u.sl4_apex.xyz, u.sl4_axis.xyz, u.sl4_apex.w, u.sl4_axis.w);
     let inner_path = cone_path_len(ro, rd, u.sl4_apex.xyz, u.sl4_axis.xyz, u.sl4_inner.x, u.sl4_axis.w);
     let donut_path = max(0.0, outer_path - inner_path);
-    // Beer-Lambert (1 − exp(−path·k)) instead of linear path×scale. Linear
-    // path makes "tangent" rays — those skimming the cone wall through a
-    // long stretch of annular volume — many times brighter than rays that
-    // cross perpendicularly through the hole. Side-view of the donut then
-    // gets a bright rim and a dim middle, which doesn't match how a real
-    // scattering volume looks. Beer-Lambert is the actual physics for
-    // light passing through a uniform-density medium: short paths give
-    // linear response, long paths saturate. With k=2.0 the rim and middle
-    // end up at comparable brightness, killing the rim-band artifact.
     let d4 = (1.0 - exp(-donut_path * 2.0)) * 1.4;
-    // Phase depends on the angle between the cone axis and the view ray
-    // (Mie scattering is a property of the *light direction*, not the
-    // local volume geometry). No 1/sin path factor — donut_path already
-    // captures volumetric depth.
-    let cos4 = abs(dot(rd, u.sl4_axis.xyz));
-    let phase4 = 0.6 + 0.4 * cos4 * cos4;
-    let sp4 = cone_sample_pos(ro, rd, u.sl4_apex.xyz, u.sl4_axis.xyz, u.sl4_axis.w);
-    c += u.sl4_color.rgb * u.sl4_color.a * d4 * phase4 * fog * fog_turb(sp4, ro, time, turb_str);
+    if d4 > 0.001 {
+        let cos4 = abs(dot(rd, u.sl4_axis.xyz));
+        let phase4 = 0.6 + 0.4 * cos4 * cos4;
+        let sp4_tip = u.sl4_apex.xyz + u.sl4_axis.xyz * u.sl4_axis.w;
+        let r4 = seg_dsq(ro, rd, u.sl4_apex.xyz, sp4_tip);
+        let sp4 = ro + rd * r4.y;
+        c += u.sl4_color.rgb * u.sl4_color.a * d4 * phase4 * fog * fog_turb(sp4, ro, time, turb_str);
+    }
 
-    // Full-screen bloom — when a cone is aimed at the camera, the entire
-    // image picks up its color. Scaled per cone by an arbitrary factor so
-    // the bloom intensity is comparable to the in-cone glow.
+    // Full-screen bloom.
     let bloom1 = cone_bloom(ro, u.sl_apex.xyz, u.sl_axis.xyz, u.sl_apex.w);
     c += u.sl_color.rgb * u.sl_color.a * bloom1 * 2.5;
     let bloom2 = cone_bloom(ro, u.sl2_apex.xyz, u.sl2_axis.xyz, u.sl2_apex.w);
@@ -380,23 +261,10 @@ fn cone_bloom(ro: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, half_ang: f32) ->
     let bloom3 = cone_bloom(ro, u.sl3_apex.xyz, u.sl3_axis.xyz, u.sl3_apex.w);
     c += u.sl3_color.rgb * u.sl3_color.a * bloom3 * 2.5;
 
-    // Output linear HDR (no tone-mapping or gamma here — that happens in
-    // the post-process tonemap pass that reads this Rgba16Float target).
     return vec4(max(c, vec3(0.0)), 1.0);
 }
 "#;
 
-// Laser triangle pipeline. Each consecutive pair of unblanked laser points
-// produces one triangle (source, P_i, P_{i+1}) — the swept surface the
-// galvos trace between two scanner positions. We rasterize them with
-// additive blending into the same HDR target the scene shader writes to.
-// This replaces the in-shader iteration over a beam list, which couldn't
-// scale past ~200 beams on integrated GPUs. With rasterization the cost
-// is bounded by the (typically small) screen coverage per triangle, not
-// by full-screen iteration count.
-//
-// The vertex shader uses `u.vp` (the forward MVP); the fragment shader is
-// trivial — vertex colors are interpolated and output as linear HDR.
 const LASER_SHADER: &str = r#"
 struct Uniforms {
     inv_vp: mat4x4<f32>,
@@ -410,24 +278,10 @@ struct Uniforms {
     vp: mat4x4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var noise_tex: texture_3d<f32>;
+@group(0) @binding(2) var noise_samp: sampler;
 
-// Cheap 3D noise for turbulent fog. Single octave, 8 hash lookups total.
-fn hash31(p: vec3<f32>) -> f32 {
-    var q = fract(p * vec3(0.1031, 0.1030, 0.0973));
-    q += dot(q, q.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
-}
-
-fn noise3(p: vec3<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let w = f * f * (3.0 - 2.0 * f);
-    let x0 = mix(mix(hash31(i), hash31(i + vec3(1.0, 0.0, 0.0)), w.x),
-                 mix(hash31(i + vec3(0.0, 1.0, 0.0)), hash31(i + vec3(1.0, 1.0, 0.0)), w.x), w.y);
-    let x1 = mix(mix(hash31(i + vec3(0.0, 0.0, 1.0)), hash31(i + vec3(1.0, 0.0, 1.0)), w.x),
-                 mix(hash31(i + vec3(0.0, 1.0, 1.0)), hash31(i + vec3(1.0, 1.0, 1.0)), w.x), w.y);
-    return mix(x0, x1, w.z);
-}
+const NS: f32 = 1.0 / 64.0;
 
 struct VIn {
     @location(0) pos: vec3<f32>,
@@ -454,88 +308,52 @@ struct VOut {
 }
 
 @fragment fn fs(in: VOut) -> @location(0) vec4<f32> {
-    // (1) Beer-Lambert attenuation along the laser plane (σ in par.y).
     let sigma = u.par.y;
     let to_frag_from_src = in.world_pos - u.src.xyz;
     let dist = length(to_frag_from_src);
     let beer = exp(-sigma * dist);
 
-    // (2) Radial falloff + wall-trace concentration. α (bary.x) is 0 at
-    //     the wall-trace edge (P_i→P_{i+1}) and 1 at SOURCE. We use α to
-    //     brighten the wall trace without creating spoke seams between
-    //     adjacent triangles (the old min(α,β,γ) highlighted shared spoke
-    //     edges, breaking continuous beams into visible segments).
-    //     The mix provides a floor so the beam volume stays visible:
-    //     wall edge (α=0) → 1.0, source (α=1) → 0.15.
     let edge = mix(1.0, 0.15, in.bary.x);
 
-    // (3) Mie-style scattering phase. WITHOUT this, beams that point at
-    //     the camera are *darker* than perpendicular ones — the opposite
-    //     of physics. The cause: a swept-beam triangle whose source-edge
-    //     points at the camera is viewed edge-on, projecting to only a
-    //     few pixels; a perpendicular triangle is viewed face-on, covering
-    //     many. Pure rasterization weights total brightness by projected
-    //     area, which is the inverse of what scattering does.
-    //     Mie compensates: the per-pixel phase factor peaks for forward
-    //     scatter (beam aligned with view → fewer pixels but each MUCH
-    //     brighter) and dips for side scatter (more pixels each dimmer),
-    //     so the TOTAL brightness ends up matching real scattering.
-    //     beam_dir is the local direction the beam was pointing at this
-    //     fragment (varies smoothly across the triangle, between v_i and
-    //     v_{i+1}). view_dir is from camera to the fragment.
-    //     pow(|cos|, 4) * 0.9 + 0.1 = 10:1 forward/perpendicular ratio,
-    //     matching the original cone shader's phase term.
     let beam_dir = to_frag_from_src / max(dist, 1e-4);
     let view_dir = normalize(in.world_pos - u.cam.xyz);
     let cos_t = abs(dot(beam_dir, view_dir));
     let cos_t2 = cos_t * cos_t;
     let phase = cos_t2 * cos_t2 * 0.9 + 0.1;
 
-    // (4) View-distance attenuation. Scattered light at P must travel
-    //     through the atmosphere to reach the camera. Same medium, so
-    //     σ_view is tied to fog strength with a baseline for clear air.
     let d_view = length(in.world_pos - u.cam.xyz);
     let sigma_view = 0.03 + u.src.w * 0.1;
     let view_atten = exp(-sigma_view * d_view);
 
-    // (5) Laser source STRENGTH (par.w) — global brightness scale.
     let strength = u.par.w;
-
-    // (6) Velocity compensation.
     let vcomp = in.vel_comp;
 
-    // (7) Turbulent fog.
     let turb_str = u.src.w;
     let time = u.cam.w;
     let wind = vec3(0.8, 0.4, 0.24) * time;
-    let n1 = noise3(in.world_pos * 4.0 + wind);
-    let n2 = noise3(in.world_pos * 9.0 + wind * 0.7 + vec3(7.3, 3.1, 11.7));
+    let n1 = textureSample(noise_tex, noise_samp, (in.world_pos * 4.0 + wind) * NS).r;
+    let n2 = textureSample(noise_tex, noise_samp, (in.world_pos * 9.0 + wind * 0.7 + vec3(7.3, 3.1, 11.7)) * NS).r;
     let n = n1 * 0.6 + n2 * 0.4;
     let sharp = smoothstep(0.2, 0.6, n);
     let density = sharp * sharp * sharp;
-    let turb = mix(1.0, density, turb_str);
+    let turb = mix(1.0, density, turb_str * 0.25);
 
-    return vec4(in.col * beer * edge * phase * view_atten * strength * vcomp * turb, 1.0);
+    let scatter_boost = 1.0 + turb_str * 4.0;
+
+    return vec4(in.col * beer * edge * phase * view_atten * strength * vcomp * turb * scatter_boost, 1.0);
 }
 "#;
 
-// Post-process tone-mapping shader. Samples the HDR Rgba16Float texture
-// produced by the main scene shader, applies Reinhard tone-mapping and
-// gamma correction, and writes the result to the LDR surface. Doing this
-// in a separate pass means the scene shader can output unbounded HDR
-// radiance and the tone-mapping logic is decoupled from the scene math.
 const TONEMAP_SHADER: &str = r#"
-// Partial mirror of the scene Uniforms struct — we only need time, which
-// lives in cam.w. WGSL requires the layout to match up to the field we
-// read, so inv_vp is declared even though we don't use it.
 struct U {
     inv_vp: mat4x4<f32>,
     cam: vec4<f32>,
 }
 
-@group(0) @binding(0) var hdr_tex: texture_2d<f32>;
-@group(0) @binding(1) var hdr_samp: sampler;
-@group(0) @binding(2) var<uniform> u: U;
+@group(0) @binding(0) var scene_tex: texture_2d<f32>;
+@group(0) @binding(1) var laser_tex: texture_2d<f32>;
+@group(0) @binding(2) var tex_samp: sampler;
+@group(0) @binding(3) var<uniform> u: U;
 
 struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> }
 
@@ -548,7 +366,6 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> }
     return o;
 }
 
-// Cheap pseudo-hash for film-grain noise.
 fn hash21(p: vec2<f32>) -> f32 {
     var q = fract(vec3(p.xyx) * 0.1031);
     q = q + dot(q, q.yzx + 33.33);
@@ -556,25 +373,26 @@ fn hash21(p: vec2<f32>) -> f32 {
 }
 
 @fragment fn fs(in: V) -> @location(0) vec4<f32> {
-    // Slight 5-tap blur on linear HDR values (before tone-mapping).
-    let dims = vec2<f32>(textureDimensions(hdr_tex));
+    // Scene (searchlights): upsampled from half-res via bilinear sampler.
+    // Already smooth — no blur needed.
+    let scene = textureSample(scene_tex, tex_samp, in.uv).rgb;
+
+    // Laser: 5-tap bloom blur on full-res HDR.
+    let dims = vec2<f32>(textureDimensions(laser_tex));
     let t = 1.0 / dims;
-    let c0 = textureSample(hdr_tex, hdr_samp, in.uv).rgb;
-    let cn = textureSample(hdr_tex, hdr_samp, in.uv + vec2(0.0,  t.y)).rgb;
-    let cs = textureSample(hdr_tex, hdr_samp, in.uv - vec2(0.0,  t.y)).rgb;
-    let ce = textureSample(hdr_tex, hdr_samp, in.uv + vec2( t.x, 0.0)).rgb;
-    let cw = textureSample(hdr_tex, hdr_samp, in.uv - vec2( t.x, 0.0)).rgb;
-    var c = c0 * 0.6 + (cn + cs + ce + cw) * 0.1;
+    let l0 = textureSample(laser_tex, tex_samp, in.uv).rgb;
+    let ln = textureSample(laser_tex, tex_samp, in.uv + vec2(0.0,  t.y)).rgb;
+    let ls = textureSample(laser_tex, tex_samp, in.uv - vec2(0.0,  t.y)).rgb;
+    let le = textureSample(laser_tex, tex_samp, in.uv + vec2( t.x, 0.0)).rgb;
+    let lw = textureSample(laser_tex, tex_samp, in.uv - vec2( t.x, 0.0)).rgb;
+    let laser = l0 * 0.6 + (ln + ls + le + lw) * 0.1;
 
+    // Composite and tonemap.
+    var c = scene + laser;
     c = max(c, vec3(0.0));
-    c = c / (c + 1.0);           // Reinhard
-    c = pow(c, vec3(1.0 / 2.2));  // gamma
+    c = c / (c + 1.0);
+    c = pow(c, vec3(1.0 / 2.2));
 
-    // Film-grain temporal noise. Per-pixel hash seeded by the pixel's
-    // screen position plus time, so the pattern is achromatic, fine, and
-    // changes every frame. Applied AFTER tone-map/gamma — this is display-
-    // space noise simulating sensor/film grain, not scene-space variance.
-    // Magnitude small enough to be a texture, not a wash.
     let time = u.cam.w;
     let n = hash21(in.p.xy + vec2(time * 137.137, time * 71.71)) - 0.5;
     c = c + vec3(n) * 0.03;
@@ -583,19 +401,6 @@ fn hash21(p: vec2<f32>) -> f32 {
 }
 "#;
 
-// FXAA post-process pass. Reads the gamma-corrected LDR target produced by
-// the tonemap pass and writes anti-aliased output to the swapchain.
-//
-// Compact "FXAA Console" variant (Timothy Lottes, FXAA 3.11). Algorithm:
-//  1. Sample center + 4 corner taps (NW/NE/SW/SE).
-//  2. Compute luma range across the 4 corners. If contrast is below the
-//     edge threshold, return the center sample untouched (skips ~80% of
-//     pixels — flat regions don't need AA).
-//  3. Otherwise compute an edge-tangent direction from corner-luma
-//     differences, normalize it to texel scale, and clamp its span.
-//  4. Sample two pairs along that direction and blend toward whichever
-//     average lies inside the local luma range — this softens jaggies
-//     along the edge tangent without smearing texture detail.
 const FXAA_SHADER: &str = r#"
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_samp: sampler;
@@ -612,9 +417,6 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> }
 }
 
 fn luma(c: vec3<f32>) -> f32 {
-    // Rec. 601 luma weights — close enough to perceptual for AA edge
-    // detection. (Rec. 709 differs by <2% on these weights and isn't
-    // worth the extra mults for this purpose.)
     return dot(c, vec3<f32>(0.299, 0.587, 0.114));
 }
 
@@ -638,37 +440,23 @@ fn luma(c: vec3<f32>) -> f32 {
     let lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
     let range = lMax - lMin;
 
-    // Aggressive thresholds: catch lower-contrast edges than the
-    // standard FXAA Console preset. Halved relative to the canonical
-    // values (0.0312 / 0.125) — picks up faint laser-streak silhouettes
-    // and the cone-against-wall horizon that would otherwise pass.
     let EDGE_THRESHOLD_MIN: f32 = 0.0156;
     let EDGE_THRESHOLD:     f32 = 0.0625;
     if range < max(EDGE_THRESHOLD_MIN, lMax * EDGE_THRESHOLD) {
         return vec4<f32>(rgbM, 1.0);
     }
 
-    // Edge-tangent direction: positive Y if luma increases toward south,
-    // positive X if luma increases toward east. Pre-rotated by 90° so
-    // the resulting `dir` already points along the edge (perpendicular
-    // to the gradient).
     var dir: vec2<f32>;
     dir.x = -((lNW + lNE) - (lSW + lSE));
     dir.y =  ((lNW + lSW) - (lNE + lSE));
 
-    // Normalize: divide by min component, scaled by a luma-dependent
-    // reduction so dim regions don't get over-blurred. Halved REDUCE_MUL
-    // and doubled SPAN_MAX vs the standard preset → the directional
-    // offset is bigger, the tangent search reaches further, and the
-    // resulting smoothing is visibly stronger.
     let REDUCE_MUL: f32 = 0.0625;
-    let REDUCE_MIN: f32 = 0.0078125; // 1/128
+    let REDUCE_MIN: f32 = 0.0078125;
     let SPAN_MAX:   f32 = 16.0;
     let reduce = max(REDUCE_MIN, (lNW + lNE + lSW + lSE) * 0.25 * REDUCE_MUL);
     let scale = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
     dir = clamp(dir * scale, vec2<f32>(-SPAN_MAX), vec2<f32>(SPAN_MAX)) * texel;
 
-    // Two-tap and four-tap averages along the edge tangent.
     let rgbA = 0.5 * (
         textureSample(src_tex, src_samp, in.uv + dir * (1.0 / 3.0 - 0.5)).rgb
       + textureSample(src_tex, src_samp, in.uv + dir * (2.0 / 3.0 - 0.5)).rgb
@@ -679,8 +467,6 @@ fn luma(c: vec3<f32>) -> f32 {
     );
     let lB = luma(rgbB);
 
-    // Pick the 4-tap result when its luma is in-range, else the safer
-    // 2-tap. (The 4-tap can drift outside [lMin, lMax] on curved edges.)
     var fxaa_rgb: vec3<f32>;
     if lB < lMin || lB > lMax {
         fxaa_rgb = rgbA;
@@ -688,15 +474,6 @@ fn luma(c: vec3<f32>) -> f32 {
         fxaa_rgb = rgbB;
     }
 
-    // Subpixel anti-aliasing — the FXAA 3.11 Quality "subpix" term.
-    // Mixes the FXAA result toward a 4-corner-neighbor average when the
-    // center pixel deviates strongly from its surroundings. This is the
-    // path that softens *thin bright features* (single-pixel laser
-    // strokes, high-frequency speckle): they have a high
-    // |lumaAvg − lM| / range ratio, which the directional FXAA above
-    // can't help — it only blurs along the detected edge tangent, not
-    // across the line. SUBPIX_BLEND = 0.75 is at the high end of the
-    // useful range; 1.0 would over-blur.
     let SUBPIX_BLEND: f32 = 0.75;
     let lumaAvg4 = (lNW + lNE + lSW + lSE) * 0.25;
     let subpix = clamp(abs(lumaAvg4 - lM) / max(range, 1e-4), 0.0, 1.0)
@@ -707,17 +484,13 @@ fn luma(c: vec3<f32>) -> f32 {
 "#;
 
 // ---------------------------------------------------------------------------
-// Render state
+// GPU resource helpers
 // ---------------------------------------------------------------------------
 
 fn create_hdr_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("hdr"),
-        size: wgpu::Extent3d {
-            width: w.max(1),
-            height: h.max(1),
-            depth_or_array_layers: 1,
-        },
+        size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -731,11 +504,7 @@ fn create_hdr_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
 fn create_ldr_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("ldr"),
-        size: wgpu::Extent3d {
-            width: w.max(1),
-            height: h.max(1),
-            depth_or_array_layers: 1,
-        },
+        size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -743,6 +512,49 @@ fn create_ldr_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
+    tex.create_view(&Default::default())
+}
+
+fn generate_noise_3d(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let n = NOISE_SIZE;
+    let mut data = vec![0u8; (n * n * n) as usize];
+    for z in 0..n {
+        for y in 0..n {
+            for x in 0..n {
+                let mut h = x.wrapping_mul(374761393)
+                    .wrapping_add(y.wrapping_mul(668265263))
+                    .wrapping_add(z.wrapping_mul(2654435761));
+                h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+                h = h ^ (h >> 16);
+                data[(z * n * n + y * n + x) as usize] = (h & 0xFF) as u8;
+            }
+        }
+    }
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("noise-3d"),
+        size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(n),
+            rows_per_image: Some(n),
+        },
+        wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n },
+    );
     tex.create_view(&Default::default())
 }
 
@@ -756,14 +568,8 @@ fn create_fxaa_bg(
         label: Some("fxaa-bg"),
         layout,
         entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(ldr_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(ldr_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
         ],
     })
 }
@@ -771,7 +577,8 @@ fn create_fxaa_bg(
 fn create_tonemap_bg(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    hdr_view: &wgpu::TextureView,
+    scene_hdr_view: &wgpu::TextureView,
+    laser_hdr_view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
     ubuf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
@@ -779,21 +586,17 @@ fn create_tonemap_bg(
         label: Some("tonemap-bg"),
         layout,
         entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(hdr_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: ubuf.as_entire_binding(),
-            },
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(scene_hdr_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(laser_hdr_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+            wgpu::BindGroupEntry { binding: 3, resource: ubuf.as_entire_binding() },
         ],
     })
 }
+
+// ---------------------------------------------------------------------------
+// Render state
+// ---------------------------------------------------------------------------
 
 struct State {
     window: Arc<Window>,
@@ -804,12 +607,10 @@ struct State {
     pipeline: wgpu::RenderPipeline,
     ubuf: wgpu::Buffer,
     bg: wgpu::BindGroup,
-    // Laser triangle pipeline (rasterized, additive HDR)
     laser_pipeline: wgpu::RenderPipeline,
     laser_vbuf: wgpu::Buffer,
-    // Reusable CPU staging buffer for laser vertices.
     laser_verts: Vec<LaserVertex>,
-    // HDR offscreen target + tone-map pass
+    scene_hdr_view: wgpu::TextureView,
     hdr_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
     tonemap_pipeline_ldr: wgpu::RenderPipeline,
@@ -826,7 +627,6 @@ struct State {
     frame_count: u32,
     fps_time: Instant,
     points: Arc<Mutex<Vec<LaserPoint>>>,
-    // Mouse orbit
     yaw: f32,
     pitch: f32,
     mouse_down: bool,
@@ -835,9 +635,6 @@ struct State {
 
 impl State {
     fn new(win: Arc<Window>, pts: Arc<Mutex<Vec<LaserPoint>>>, fxaa_enabled: bool, fog_strength: f32) -> Self {
-        // Respects WGPU_BACKEND env var. Default includes GL + Vulkan.
-        // GL is more stable on Intel integrated (ANV loses device on Wayland).
-        // Use WGPU_BACKEND=gl to force GL if Vulkan crashes.
         let inst = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let surface = inst.create_surface(win.clone()).unwrap();
         let adapter = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
@@ -846,7 +643,6 @@ impl State {
             ..Default::default()
         }))
         .or_else(|| {
-            // Vulkan adapter failed, retry without surface constraint
             eprintln!("retrying adapter without surface hint...");
             pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default()))
         })
@@ -864,8 +660,6 @@ impl State {
         let caps = surface.get_capabilities(&adapter);
         eprintln!("Formats: {:?}", caps.formats);
         eprintln!("Present modes: {:?}", caps.present_modes);
-        // Prefer linear (non-sRGB) format — shader does its own gamma correction.
-        // Using sRGB format would double-gamma and wash out colors.
         let format = caps
             .formats
             .iter()
@@ -874,7 +668,6 @@ impl State {
             .unwrap_or(caps.formats[0]);
         eprintln!("Using format: {format:?}");
 
-        // Use actual window size (may differ from requested on Wayland with scaling)
         let size = win.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -888,24 +681,54 @@ impl State {
         };
         surface.configure(&device, &config);
 
+        // Generate 3D noise texture (replaces per-fragment procedural noise).
+        let noise_view = generate_noise_3d(&device, &queue);
+        let noise_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("noise-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
 
-        // Single uniform binding shared by the scene and laser pipelines.
+        // Scene + laser bind group layout: uniform + noise_tex(3D) + noise_samp.
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
 
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -926,7 +749,6 @@ impl State {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs"),
-                // Scene renders into the HDR offscreen target, NOT the surface.
                 targets: &[Some(HDR_FORMAT.into())],
                 compilation_options: Default::default(),
             }),
@@ -937,10 +759,7 @@ impl State {
             cache: None,
         });
 
-        // ---- Laser triangle pipeline ----
-        // Reuses the same uniform buffer (shares the scene's `bgl` and `pl`),
-        // but takes vertices from a vertex buffer (LaserVertex) and uses
-        // additive blending into the HDR target.
+        // Laser triangle pipeline.
         let laser_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("laser-shader"),
             source: wgpu::ShaderSource::Wgsl(LASER_SHADER.into()),
@@ -949,26 +768,10 @@ impl State {
             array_stride: std::mem::size_of::<LaserVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &[
-                wgpu::VertexAttribute {
-                    shader_location: 0,
-                    offset: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    shader_location: 1,
-                    offset: 12, // 3 floats: pos
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    shader_location: 2,
-                    offset: 24, // 6 floats: pos + col
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    shader_location: 3,
-                    offset: 36, // 9 floats: pos + col + bary
-                    format: wgpu::VertexFormat::Float32,
-                },
+                wgpu::VertexAttribute { shader_location: 0, offset: 0, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { shader_location: 1, offset: 12, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { shader_location: 2, offset: 24, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { shader_location: 3, offset: 36, format: wgpu::VertexFormat::Float32 },
             ],
         };
         let additive_blend = wgpu::BlendState {
@@ -1004,7 +807,7 @@ impl State {
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None, // emissive sheets, viewable from either side
+                cull_mode: None,
                 ..Default::default()
             },
             depth_stencil: None,
@@ -1013,7 +816,7 @@ impl State {
             cache: None,
         });
 
-        // ---- Tone-map post-process pipeline ----
+        // Tonemap pipeline: composites half-res scene + full-res laser, tonemaps.
         let tonemap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tonemap-shader"),
             source: wgpu::ShaderSource::Wgsl(TONEMAP_SHADER.into()),
@@ -1034,11 +837,21 @@ impl State {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -1054,11 +867,6 @@ impl State {
             bind_group_layouts: &[&tonemap_bgl],
             push_constant_ranges: &[],
         });
-        // Two tonemap pipelines that share everything except output
-        // format: one targets the LDR intermediate (for the FXAA path)
-        // and one targets the swapchain (for the direct, no-AA path).
-        // We pick which to draw with at render time based on the
-        // `--fxaa` flag, avoiding a redundant copy pass when AA is off.
         let make_tonemap_pipeline = |label: &str, target: wgpu::TextureFormat| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -1091,8 +899,6 @@ impl State {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // Laser triangle vertex buffer. Sized for the worst case: every
-        // point in DISPLAY_BUF participating in two triangles.
         let laser_vbuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("laser-vbuf"),
             size: (MAX_LASER_VERTS * std::mem::size_of::<LaserVertex>()) as u64,
@@ -1102,12 +908,18 @@ impl State {
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scene-bg"),
             layout: &bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ubuf.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&noise_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&noise_sampler) },
+            ],
         });
 
+        let scene_hdr_view = create_hdr_view(
+            &device,
+            (config.width / SCENE_SCALE).max(1),
+            (config.height / SCENE_SCALE).max(1),
+        );
         let hdr_view = create_hdr_view(&device, config.width, config.height);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("hdr-sampler"),
@@ -1115,9 +927,11 @@ impl State {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let tonemap_bg = create_tonemap_bg(&device, &tonemap_bgl, &hdr_view, &sampler, &ubuf);
+        let tonemap_bg = create_tonemap_bg(
+            &device, &tonemap_bgl, &scene_hdr_view, &hdr_view, &sampler, &ubuf,
+        );
 
-        // ---- FXAA post-process pipeline ----
+        // FXAA pipeline.
         let fxaa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fxaa-shader"),
             source: wgpu::ShaderSource::Wgsl(FXAA_SHADER.into()),
@@ -1160,7 +974,6 @@ impl State {
             fragment: Some(wgpu::FragmentState {
                 module: &fxaa_shader,
                 entry_point: Some("fs"),
-                // Final output to the swapchain in its native format.
                 targets: &[Some(format.into())],
                 compilation_options: Default::default(),
             }),
@@ -1185,6 +998,7 @@ impl State {
             laser_pipeline,
             laser_vbuf,
             laser_verts: Vec::with_capacity(MAX_LASER_VERTS),
+            scene_hdr_view,
             hdr_view,
             sampler,
             tonemap_pipeline_ldr,
@@ -1201,8 +1015,6 @@ impl State {
             frame_count: 0,
             fps_time: Instant::now(),
             points: pts,
-            // Initial look direction: forward (-Z) and slightly down — same
-            // view as the previous orbit camera at default settings.
             yaw: 0.0,
             pitch: -0.4,
             mouse_down: false,
@@ -1215,12 +1027,16 @@ impl State {
             self.config.width = width;
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
-            // HDR target must match new dimensions; the bind group must
-            // also be recreated since the texture view changes.
+            self.scene_hdr_view = create_hdr_view(
+                &self.device,
+                (width / SCENE_SCALE).max(1),
+                (height / SCENE_SCALE).max(1),
+            );
             self.hdr_view = create_hdr_view(&self.device, width, height);
             self.tonemap_bg = create_tonemap_bg(
                 &self.device,
                 &self.tonemap_bgl,
+                &self.scene_hdr_view,
                 &self.hdr_view,
                 &self.sampler,
                 &self.ubuf,
@@ -1239,9 +1055,6 @@ impl State {
         let t = self.t0.elapsed().as_secs_f32();
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
 
-        // FPS-style camera: position is fixed; yaw/pitch rotate the view
-        // direction around the camera itself instead of orbiting a scene
-        // center. Mouse drag changes where you look from a stationary head.
         let cam = Vec3::new(0.0, 2.0, 4.5);
         let dir = Vec3::new(
             self.yaw.sin() * self.pitch.cos(),
@@ -1252,20 +1065,6 @@ impl State {
         let vp = Mat4::perspective_rh(55f32.to_radians(), aspect, 0.1, 50.0)
             * Mat4::look_at_rh(cam, center, Vec3::Y);
 
-        // Build the laser triangle list. For each consecutive pair of
-        // unblanked points, emit one triangle (SOURCE, P_i, P_{i+1}) — the
-        // surface the beam sweeps in 3D between two scanner positions.
-        // Vertex color = laser color × intensity (linear HDR brightness).
-        // The source vertex inherits the AVERAGE of the two endpoint colors,
-        // which is the natural choice for scattered light: the swept beam
-        // along this segment emits roughly that color, and additive
-        // blending across many adjacent triangles correctly accumulates the
-        // total scattered brightness at the apex.
-        //
-        // Per-beam endpoint world position: extend BEAM_LEN units from the
-        // source along the direction (target − source), where target is the
-        // ILDA point lifted to z = WALL_Z. This makes beams visibly extend
-        // past the camera when they point at it.
         let endpoint_world = |p: &LaserPoint| -> [f32; 3] {
             let tx = p.x as f32 / 32767.0 * 1.5;
             let ty = p.y as f32 / 32767.0 * 1.5;
@@ -1290,11 +1089,6 @@ impl State {
         const REF_LEN: f32 = 0.05;
         const MIN_COMP: f32 = 0.05;
         const MAX_COMP: f32 = 3.0;
-        // Minimum segment length below which the triangle is skipped.
-        // At true dwell points the galvo is stationary — there is no
-        // swept surface to rasterize. The brightness at corners comes
-        // from multiple adjacent triangles overlapping additively, not
-        // from inflating a single degenerate triangle.
         const MIN_SEG: f32 = 0.004;
 
         self.laser_verts.clear();
@@ -1303,13 +1097,6 @@ impl State {
             let n = pts.len();
             let max_pairs = (MAX_LASER_VERTS / 3).min(n.saturating_sub(1));
 
-            // Precompute per-point velocity compensation. v_comp[i] uses
-            // the segment from point i-1 to point i (the velocity at
-            // which the galvo *arrived* at point i). Blanked points are
-            // included in the time budget — even though they emit no
-            // light themselves, they still consume one dt of scan time,
-            // so they correctly contribute to the velocity at the next
-            // lit point. v_comp[0] falls back to neutral 1.0.
             let mut v_comp: Vec<f32> = Vec::with_capacity(n);
             let mut prev_pos: Option<[f32; 3]> = None;
             for p in pts.iter() {
@@ -1320,10 +1107,6 @@ impl State {
                         let dy = pos[1] - pp[1];
                         let dz = pos[2] - pp[2];
                         let seg_len = (dx * dx + dy * dy + dz * dz).sqrt();
-                        // sqrt scaling: perceived brightness ~ 1/sqrt(v).
-                        // Linear 1/v double-counts concentration because
-                        // the rasterizer already gives small triangles
-                        // fewer pixels (= more energy per pixel).
                         (REF_LEN / seg_len.max(1e-6)).sqrt().clamp(MIN_COMP, MAX_COMP)
                     }
                     None => 1.0,
@@ -1345,140 +1128,88 @@ impl State {
                     (ca[1] + cb[1]) * 0.5,
                     (ca[2] + cb[2]) * 0.5,
                 ];
-                let pa_raw = endpoint_world(a);
-                let pb_raw = endpoint_world(b);
+                let pa = endpoint_world(a);
+                let pb = endpoint_world(b);
                 let comp_a = v_comp[i];
                 let comp_b = v_comp[i + 1];
                 let comp_s = (comp_a + comp_b) * 0.5;
 
-                let dx = pb_raw[0] - pa_raw[0];
-                let dy = pb_raw[1] - pa_raw[1];
-                let dz = pb_raw[2] - pa_raw[2];
+                let dx = pb[0] - pa[0];
+                let dy = pb[1] - pa[1];
+                let dz = pb[2] - pa[2];
                 let seg = (dx * dx + dy * dy + dz * dz).sqrt();
                 if seg < MIN_SEG {
                     continue;
                 }
-                let (pa, pb) = (pa_raw, pb_raw);
 
                 self.laser_verts.push(LaserVertex {
-                    pos: SOURCE,
-                    color: cs,
-                    bary: [1.0, 0.0, 0.0],
-                    vel_comp: comp_s,
+                    pos: SOURCE, color: cs, bary: [1.0, 0.0, 0.0], vel_comp: comp_s,
                 });
                 self.laser_verts.push(LaserVertex {
-                    pos: pa,
-                    color: ca,
-                    bary: [0.0, 1.0, 0.0],
-                    vel_comp: comp_a,
+                    pos: pa, color: ca, bary: [0.0, 1.0, 0.0], vel_comp: comp_a,
                 });
                 self.laser_verts.push(LaserVertex {
-                    pos: pb,
-                    color: cb,
-                    bary: [0.0, 0.0, 1.0],
-                    vel_comp: comp_b,
+                    pos: pb, color: cb, bary: [0.0, 0.0, 1.0], vel_comp: comp_b,
                 });
             }
         }
         let laser_vert_count = self.laser_verts.len() as u32;
 
-        // Searchlight 1 (diffuse, warm): apex above the laser source, axis
-        // sweeping in the horizontal plane (continuous yaw, never reverses)
-        // with a slight downward tilt so the cone slices through the beam
-        // volume.
+        // Searchlight animations.
         let sl_yaw = t * 0.4;
         let sl_tilt = -0.18_f32;
-        let sl_apex = [0.0, 1.4, 0.5, 0.13_f32]; // .w = half-angle (~7.5°)
+        let sl_apex = [0.0, 1.4, 0.5, 0.13_f32];
         let sl_axis = [
-            sl_yaw.sin() * sl_tilt.cos(),
-            sl_tilt.sin(),
-            sl_yaw.cos() * sl_tilt.cos(),
-            5.5_f32, // length
+            sl_yaw.sin() * sl_tilt.cos(), sl_tilt.sin(),
+            sl_yaw.cos() * sl_tilt.cos(), 5.5_f32,
         ];
-        let sl_color = [1.0, 0.92, 0.78, 0.45_f32]; // warm white, intensity
+        let sl_color = [1.0, 0.92, 0.78, 0.45_f32];
 
-        // Searchlight 2 (sharp, cool): offset position, counter-rotating at
-        // a different speed so the two beams cross visibly. Narrower cone
-        // and lower intensity since the smoothstep edge gives uniform
-        // brightness across the interior (no axis hot-spot to tone-map).
         let sl2_yaw = -t * 0.55 + 1.0;
         let sl2_tilt = -0.10_f32;
-        let sl2_apex = [-0.4, 1.5, 0.2, 0.09_f32]; // .w = half-angle (~5.2°)
+        let sl2_apex = [-0.4, 1.5, 0.2, 0.09_f32];
         let sl2_axis = [
-            sl2_yaw.sin() * sl2_tilt.cos(),
-            sl2_tilt.sin(),
-            sl2_yaw.cos() * sl2_tilt.cos(),
-            5.0_f32,
+            sl2_yaw.sin() * sl2_tilt.cos(), sl2_tilt.sin(),
+            sl2_yaw.cos() * sl2_tilt.cos(), 5.0_f32,
         ];
-        let sl2_color = [0.7, 0.85, 1.0, 0.3_f32]; // cool blue-white
+        let sl2_color = [0.7, 0.85, 1.0, 0.3_f32];
 
-        // Searchlight 3 (wide pure blue, soft): no panning — fixed forward
-        // direction (yaw = 0). Tilt oscillates smoothly between 0° (axis
-        // along +Z, horizontal) and 70° (axis pitched upward). Wide
-        // half-angle + gentle Gaussian falloff gives a broad, soft volume.
         let sl3_max_tilt = 70.0_f32.to_radians();
-        // 0.5*(1 - cos) maps the cycle to [0, max_tilt] starting at 0.
         let sl3_tilt = 0.5 * (1.0 - (t * 0.7).cos()) * sl3_max_tilt;
-        let sl3_apex = [0.0, -1.5, 0.5, 0.28_f32]; // .w = half-angle (~16°)
+        let sl3_apex = [0.0, -1.5, 0.5, 0.28_f32];
         let sl3_axis = [0.0, sl3_tilt.sin(), sl3_tilt.cos(), 5.5_f32];
-        let sl3_color = [0.0, 0.0, 1.0, 0.35_f32]; // pure blue
+        let sl3_color = [0.0, 0.0, 1.0, 0.35_f32];
 
-        // Searchlight 4 (donut): a hollow cone — bright ring instead of
-        // filled disk. Slowly pans yaw, slight downward tilt. Magenta to
-        // distinguish from the other three.
         let sl4_yaw = t * 0.3 + 1.5;
         let sl4_tilt = -0.15_f32;
-        let sl4_outer_ang = 0.18_f32; // ~10.3°
-        let sl4_inner_ang = 0.11_f32; // ~6.3°  (ring is between these two)
+        let sl4_outer_ang = 0.18_f32;
+        let sl4_inner_ang = 0.11_f32;
         let sl4_apex = [0.7, 1.2, 0.4, sl4_outer_ang];
         let sl4_axis = [
-            sl4_yaw.sin() * sl4_tilt.cos(),
-            sl4_tilt.sin(),
-            sl4_yaw.cos() * sl4_tilt.cos(),
-            9.0_f32, // length
+            sl4_yaw.sin() * sl4_tilt.cos(), sl4_tilt.sin(),
+            sl4_yaw.cos() * sl4_tilt.cos(), 9.0_f32,
         ];
-        let sl4_color = [0.0, 0.9, 1.0, 0.5_f32]; // cyan
+        let sl4_color = [0.0, 0.9, 1.0, 0.5_f32];
         let sl4_inner = [sl4_inner_ang, 0.0, 0.0, 0.0];
 
-        // Upload
         let uniforms = Uniforms {
             inv_vp: vp.inverse().to_cols_array_2d(),
             cam_pos: [cam.x, cam.y, cam.z, t],
             source: [SOURCE[0], SOURCE[1], SOURCE[2], self.fog_strength],
-            // params: .x = fog, .y = Beer-Lambert σ for laser planes,
-            // .z = wall_z (kept for shader uses),
-            // .w = laser source STRENGTH (global brightness scale for the
-            //      laser triangles). 1.0 was the prior baseline; set to 0.1
-            //      because at the prior baseline the spokes and wall trace
-            //      saturated to white in the additive HDR accumulation,
-            //      losing the green color and obscuring the pattern.
             params: [1.0, 0.18, WALL_Z, 0.8],
-            sl_apex,
-            sl_axis,
-            sl_color,
-            sl2_apex,
-            sl2_axis,
-            sl2_color,
-            sl3_apex,
-            sl3_axis,
-            sl3_color,
-            sl4_apex,
-            sl4_axis,
-            sl4_color,
-            sl4_inner,
+            sl_apex, sl_axis, sl_color,
+            sl2_apex, sl2_axis, sl2_color,
+            sl3_apex, sl3_axis, sl3_color,
+            sl4_apex, sl4_axis, sl4_color, sl4_inner,
             vp: vp.to_cols_array_2d(),
         };
-        self.queue
-            .write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&uniforms));
+        self.queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&uniforms));
         if laser_vert_count > 0 {
             self.queue.write_buffer(
-                &self.laser_vbuf,
-                0,
-                bytemuck::cast_slice(&self.laser_verts),
+                &self.laser_vbuf, 0, bytemuck::cast_slice(&self.laser_verts),
             );
         }
 
-        // Draw
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -1493,13 +1224,29 @@ impl State {
         let view = frame.texture.create_view(&Default::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
 
-        // Pass 1: scene → HDR offscreen target (linear, unbounded radiance).
-        // Both pipelines bind the same uniform buffer; the second pipeline
-        // uses additive blending so it accumulates onto the scene shader's
-        // output rather than overwriting it.
+        // Pass 1: Scene (searchlights + bloom) → half-res HDR.
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.scene_hdr_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // Pass 2: Laser triangles → full-res HDR (always clear; draw if data).
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("laser-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.hdr_view,
                     resolve_target: None,
@@ -1510,11 +1257,6 @@ impl State {
                 })],
                 ..Default::default()
             });
-            // Cones, background, bloom (full-screen triangle)
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bg, &[]);
-            pass.draw(0..3, 0..1);
-            // Laser swept-beam triangles (additive)
             if laser_vert_count > 0 {
                 pass.set_pipeline(&self.laser_pipeline);
                 pass.set_bind_group(0, &self.bg, &[]);
@@ -1523,8 +1265,8 @@ impl State {
             }
         }
 
+        // Pass 3+: Tonemap (composites half-res scene + full-res laser).
         if self.fxaa_enabled {
-            // Pass 2a: HDR → LDR intermediate (tone-map + gamma).
             {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("tonemap-pass-ldr"),
@@ -1542,7 +1284,6 @@ impl State {
                 pass.set_bind_group(0, &self.tonemap_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
-            // Pass 2b: LDR → surface, applying FXAA.
             {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("fxaa-pass"),
@@ -1561,7 +1302,6 @@ impl State {
                 pass.draw(0..3, 0..1);
             }
         } else {
-            // Pass 2: HDR → surface directly (tone-map + gamma, no AA).
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tonemap-pass-surface"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1583,7 +1323,6 @@ impl State {
         self.window.pre_present_notify();
         frame.present();
 
-        // FPS counter (only counts actually presented frames)
         self.frame_count += 1;
         let now = Instant::now();
         let elapsed = now.duration_since(self.fps_time).as_secs_f32();
@@ -1656,10 +1395,6 @@ impl ApplicationHandler for App {
                         if let Some((lx, ly)) = s.last_mouse {
                             let dx = (position.x - lx) as f32;
                             let dy = (position.y - ly) as f32;
-                            // Drag-the-scene convention: dragging the cursor
-                            // right pulls the scene right, so the camera
-                            // rotates left (yaw decreases). Likewise, drag
-                            // down → camera tilts up.
                             s.yaw -= dx * 0.005;
                             s.pitch = (s.pitch + dy * 0.005).clamp(-1.4, 1.4);
                         }
@@ -1682,9 +1417,6 @@ impl ApplicationHandler for App {
 // ---------------------------------------------------------------------------
 
 fn main() {
-    // Tiny CLI: `--fxaa` enables the FXAA post-process pass. Off by
-    // default — the unfiltered output preserves single-pixel-thin laser
-    // strokes that FXAA can over-soften.
     let fxaa_enabled = std::env::args().any(|a| a == "--fxaa");
 
     let args: Vec<String> = std::env::args().collect();
@@ -1693,11 +1425,10 @@ fn main() {
         .position(|a| a == "--fog")
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0.4);
+        .unwrap_or(0.15);
 
     let points = Arc::new(Mutex::new(Vec::<LaserPoint>::with_capacity(DISPLAY_BUF)));
 
-    // UDP receiver thread
     {
         let pts = points.clone();
         thread::spawn(move || {
