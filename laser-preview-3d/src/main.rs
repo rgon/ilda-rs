@@ -311,36 +311,38 @@ struct VOut {
     let sigma = u.par.y;
     let to_frag_from_src = in.world_pos - u.src.xyz;
     let dist = length(to_frag_from_src);
-    let beer = exp(-sigma * dist);
 
     let edge = mix(1.0, 0.15, in.bary.x);
 
     let beam_dir = to_frag_from_src / max(dist, 1e-4);
-    let view_dir = normalize(in.world_pos - u.cam.xyz);
+    let to_cam = in.world_pos - u.cam.xyz;
+    let d_view = length(to_cam);
+    let view_dir = to_cam / max(d_view, 1e-4);
     let cos_t = abs(dot(beam_dir, view_dir));
     let cos_t2 = cos_t * cos_t;
     let phase = cos_t2 * cos_t2 * 0.9 + 0.1;
 
-    let d_view = length(in.world_pos - u.cam.xyz);
     let sigma_view = 0.03 + u.src.w * 0.1;
-    let view_atten = exp(-sigma_view * d_view);
+    let atten = exp(-(sigma * dist + sigma_view * d_view));
 
     let strength = u.par.w;
     let vcomp = in.vel_comp;
 
     let turb_str = u.src.w;
-    let time = u.cam.w;
-    let wind = vec3(0.8, 0.4, 0.24) * time;
-    let n1 = textureSample(noise_tex, noise_samp, (in.world_pos * 4.0 + wind) * NS).r;
-    let n2 = textureSample(noise_tex, noise_samp, (in.world_pos * 9.0 + wind * 0.7 + vec3(7.3, 3.1, 11.7)) * NS).r;
-    let n = n1 * 0.6 + n2 * 0.4;
-    let sharp = smoothstep(0.2, 0.6, n);
-    let density = sharp * sharp * sharp;
-    let turb = mix(1.0, density, turb_str * 0.25);
+    var turb = 1.0;
+    var scatter_boost = 1.0 + turb_str * 4.0;
+    if turb_str > 0.1 {
+        let time = u.cam.w;
+        let wind = vec3(0.8, 0.4, 0.24) * time;
+        let n1 = textureSample(noise_tex, noise_samp, (in.world_pos * 4.0 + wind) * NS).r;
+        let n2 = textureSample(noise_tex, noise_samp, (in.world_pos * 9.0 + wind * 0.7 + vec3(7.3, 3.1, 11.7)) * NS).r;
+        let n = n1 * 0.6 + n2 * 0.4;
+        let sharp = smoothstep(0.2, 0.6, n);
+        let density = sharp * sharp * sharp;
+        turb = mix(1.0, density, turb_str * 0.25);
+    }
 
-    let scatter_boost = 1.0 + turb_str * 4.0;
-
-    return vec4(in.col * beer * edge * phase * view_atten * strength * vcomp * turb * scatter_boost, 1.0);
+    return vec4(in.col * atten * edge * phase * strength * vcomp * turb * scatter_boost, 1.0);
 }
 "#;
 
